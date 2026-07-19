@@ -5,6 +5,7 @@ A [pi coding agent](https://pi.dev/) extension that gives you a live TUI dashboa
 ## Features
 
 - See every agent's workspace, branch, PR, Jira ticket, and last activity at a glance
+- Distinguishes **blocked** (waiting on a permission/input prompt) from working, done, and idle — not just busy/idle
 - Color-coded commit status (green → yellow-green → yellow → amber → red)
 - Auto-refreshes every 5 seconds
 - Navigate cards with arrow keys; press Enter to jump to that agent's tmux pane/window
@@ -94,6 +95,8 @@ When `send_to_agent` is called, the message is written to a per-workspace inbox 
 Three extension files are installed:
 
 **`cc-reporter.ts`** runs silently in every pi instance. It listens to pi lifecycle events (`session_start`, `turn_start`, `turn_end`, etc.) and writes a JSON state file to `~/.pi/agent/cc-state/<workspace>.json`. It also polls `~/.pi/agent/cc-inbox/<workspace>.json` every 500ms for incoming supervisor commands, injecting any found message as a user turn via `pi.sendUserMessage()`. A separate config file in `~/.pi/agent/cc-config/` stores the Jira ticket association and survives agent restarts.
+
+Each state file carries a computed `status`: `blocked`, `working`, `done`, or `idle` (`error` is reserved for future use). pi has no lifecycle event for "an agent is sitting at a permission prompt" — an agent stuck there still looks like it's mid-turn (`isStreaming: true`), since it hasn't emitted `turn_end`. `cc-reporter` infers `blocked` from staleness instead: if `isStreaming` has been `true` for over 60 seconds, something is waiting on a human, not producing tokens. A background timer refreshes `status` every 10s even when no new pi event fires, so a stuck agent doesn't stay mislabeled indefinitely. `command-center.ts` and `cc-supervisor.ts` both read this field directly rather than re-deriving it.
 
 **`command-center.ts`** registers the `/cc` command. When opened, it reads all state files, cross-references live tmux panes (to pick up non-pi terminals as "orphan" cards), fetches open PRs via `gh`, and renders the full-screen dashboard.
 

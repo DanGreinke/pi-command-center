@@ -23,18 +23,17 @@ import { Type } from "typebox";
 
 const CC_STATE_DIR = join(homedir(), ".pi/agent/cc-state");
 const CC_INBOX_DIR = join(homedir(), ".pi/agent/cc-inbox");
-const STALE_STREAMING_MS = 2 * 60 * 1000; // mirror cc-reporter's staleness threshold
 
 function workspaceKey(cwd: string): string {
   return cwd.replace(/^\//, "").replace(/\//g, "_");
 }
 
-function isActuallyStreaming(state: any): boolean {
-  return (
-    state.isStreaming &&
-    !!state.lastActivity &&
-    Date.now() - new Date(state.lastActivity).getTime() < STALE_STREAMING_MS
-  );
+// cc-reporter.ts computes and writes `status` ("blocked" | "working" | "done"
+// | "idle" | "error") on every state write — it's the single source of
+// truth. We only fall back here for state files written before this field
+// existed (a stale file from a not-yet-restarted pi session).
+function agentStatus(state: any): string {
+  return state.status ?? "idle";
 }
 
 function readAllStates(): any[] {
@@ -68,7 +67,9 @@ export default function ccSupervisorExtension(pi: ExtensionAPI) {
     name: "list_agents",
     label: "List Agents",
     description:
-      "List all running pi agent sessions with their current status, branch, Jira ticket, and most recent activity summary. Call this to get an overview of what all agents are working on.",
+      "List all running pi agent sessions with their current status, branch, Jira ticket, and most recent activity summary. " +
+      'status is one of "blocked" (waiting on a permission/input prompt — needs a human), "working", "done" (finished a turn recently), or "idle". ' +
+      "Call this to get an overview of what all agents are working on, or to answer questions like \"who's blocked?\"",
     parameters: Type.Object({}),
 
     async execute(_toolCallId, _params, _signal, _onUpdate, _ctx) {
@@ -82,7 +83,7 @@ export default function ccSupervisorExtension(pi: ExtensionAPI) {
       const summaries = states.map((s) => ({
         workspace: s.workspace,
         branch: s.branch || "(none)",
-        status: isActuallyStreaming(s) ? "busy" : "idle",
+        status: agentStatus(s),
         lastActive: relativeTime(s.lastActivity),
         jiraTicket: s.jiraTicket ?? null,
         summary: s.lastSummary || "(no summary yet)",
@@ -114,7 +115,7 @@ export default function ccSupervisorExtension(pi: ExtensionAPI) {
       const detail = {
         workspace: state.workspace,
         branch: state.branch || "(none)",
-        status: isActuallyStreaming(state) ? "busy" : "idle",
+        status: agentStatus(state),
         lastActive: relativeTime(state.lastActivity),
         jiraTicket: state.jiraTicket ?? null,
         summary: state.lastSummary || "(no summary yet)",
@@ -152,7 +153,7 @@ export default function ccSupervisorExtension(pi: ExtensionAPI) {
           join(CC_INBOX_DIR, workspaceKey(params.workspace) + ".json"),
           JSON.stringify({ message: params.message, timestamp: new Date().toISOString(), from: "supervisor" }),
         );
-        const busy = isActuallyStreaming(state);
+        const busy = agentStatus(state) === "working" || agentStatus(state) === "blocked";
         const status = busy
           ? "Agent is currently busy — message will be delivered after its current task finishes."
           : "Message queued for delivery (arrives within ~500ms).";

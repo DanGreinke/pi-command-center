@@ -30,6 +30,25 @@ const CC_STATE_DIR = join(homedir(), ".pi/agent/cc-state");
 const CC_CONFIG_DIR = join(homedir(), ".pi/agent/cc-config");
 const CC_INBOX_DIR = join(homedir(), ".pi/agent/cc-inbox");
 
+// Phase 1 status heuristic thresholds.
+//
+// pi has no permission/tool-approval lifecycle event distinct from `tool_call`
+// (confirmed against the extension event catalog — the closest thing is
+// `tool_call`, which an extension can intercept synchronously with its own
+// `ctx.ui.select()` prompt; there's no separate signal fired to *other*
+// extensions when a prompt is showing). An agent sitting at a permission
+// prompt has not emitted `turn_end`, so `isStreaming` stays `true` the whole
+// time it's waiting on the user — the naive `!isStreaming` proxy would render
+// it as "idle" (or "busy" forever), both wrong. We infer "blocked" from
+// staleness instead: a genuinely working agent keeps emitting stream events,
+// so `isStreaming` frozen for over a minute means something is waiting on
+// input, not producing tokens.
+const BLOCKED_STALE_MS = 60 * 1000; // isStreaming stuck this long → assume blocked at a prompt
+const DONE_WINDOW_MS = 2 * 60 * 1000; // recently finished vs. truly idle
+const STATUS_REFRESH_MS = 10 * 1000; // repaint status on a timer even with no new pi events (see statusPoller below)
+
+type CCStatus = "blocked" | "working" | "done" | "idle" | "error";
+
 interface CCState {
   workspace: string;
   branch: string;
@@ -43,6 +62,16 @@ interface CCState {
   tmuxPane: string | undefined;
   tmuxWindow: string | undefined;
   jiraTicket: string | null;
+  status: CCStatus;
+}
+
+// Single source of truth for status — every consumer (status line, picker,
+// overlay, orchestrator tools) should read `state.status` rather than
+// re-deriving it from isStreaming/lastActivity.
+function computeStatus(isStreaming: boolean, lastActivity: string): CCStatus {
+  const staleMs = lastActivity ? Date.now() - new Date(lastActivity).getTime() : Infinity;
+  if (isStreaming) return staleMs > BLOCKED_STALE_MS ? "blocked" : "working";
+  return staleMs < DONE_WINDOW_MS ? "done" : "idle";
 }
 
 function workspaceKey(cwd: string): string {
@@ -141,9 +170,12 @@ function extractLastSummary(messages: any[]): string {
 export default function ccReporterExtension(pi: ExtensionAPI) {
   let state: CCState | null = null;
   let inboxPoller: ReturnType<typeof setInterval> | null = null;
+  let statusPoller: ReturnType<typeof setInterval> | null = null;
 
   function writeState() {
     if (!state) return;
+    // Recompute on every write so status is never staler than the fields it's derived from.
+    state.status = computeStatus(state.isStreaming, state.lastActivity);
     try {
       mkdirSync(CC_STATE_DIR, { recursive: true });
       writeFileSync(stateFilePath(state.workspace), JSON.stringify(state, null, 2));
@@ -179,6 +211,7 @@ export default function ccReporterExtension(pi: ExtensionAPI) {
       tmuxPane: process.env.TMUX_PANE,
       tmuxWindow: getTmuxWindowId(),
       jiraTicket: config.jiraTicket,
+      status: "done", // placeholder — writeState() recomputes immediately below
     };
     writeState();
 
@@ -205,6 +238,19 @@ export default function ccReporterExtension(pi: ExtensionAPI) {
     processInbox(); // handle anything left from a previous crashed session
     if (inboxPoller) clearInterval(inboxPoller); // guard against re-entrant session_start
     inboxPoller = setInterval(processInbox, 500);
+
+    // An agent parked at a permission prompt never fires another pi event —
+    // isStreaming stays true and lastActivity stops advancing. Without this
+    // timer, writeState() (and thus status) would only ever refresh on the
+    // next real event, so "blocked" could go undetected indefinitely. Poll
+    // independently so status crosses the BLOCKED_STALE_MS threshold on its
+    // own clock.
+    if (statusPoller) clearInterval(statusPoller); // guard against re-entrant session_start
+    statusPoller = setInterval(() => {
+      if (!state) return;
+      const next = computeStatus(state.isStreaming, state.lastActivity);
+      if (next !== state.status) writeState();
+    }, STATUS_REFRESH_MS);
   });
 
   pi.on("agent_start", async (_event, ctx) => {
@@ -243,6 +289,8 @@ export default function ccReporterExtension(pi: ExtensionAPI) {
   pi.on("session_shutdown", async (_event, _ctx) => {
     if (inboxPoller) clearInterval(inboxPoller);
     inboxPoller = null;
+    if (statusPoller) clearInterval(statusPoller);
+    statusPoller = null;
     deleteState();
     state = null;
   });

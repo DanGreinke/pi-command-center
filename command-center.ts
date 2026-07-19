@@ -30,6 +30,10 @@ const REFRESH_INTERVAL_MS = 5000;
 const CHROME_LINES = 6;
 const CARD_GAP = 1;
 
+// Computed and written by cc-reporter.ts on every state write — this overlay
+// reads it rather than re-deriving it from isStreaming/lastActivity.
+type CCStatus = "blocked" | "working" | "done" | "idle" | "error";
+
 interface CCState {
   workspace: string;
   branch: string;
@@ -43,6 +47,7 @@ interface CCState {
   tmuxPane: string | undefined;
   tmuxWindow: string | undefined;
   jiraTicket: string | null;
+  status: CCStatus | undefined; // undefined only for state files written before Phase 1
 }
 
 interface PRInfo {
@@ -65,6 +70,7 @@ interface AgentInfo {
   tmuxPane: string | undefined;
   tmuxWindow: string | undefined;
   jiraTicket: string | null;
+  status: CCStatus | undefined; // undefined for orphan (non-pi) tmux panes
   pr: PRInfo | null;
   isOrphan: boolean;
   commitsAhead: number | null;
@@ -225,6 +231,7 @@ function buildAgentList(): AgentInfo[] {
       tmuxPane: state.tmuxPane,
       tmuxWindow,
       jiraTicket: state.jiraTicket,
+      status: state.status ?? "idle",
       pr: null,
       isOrphan: false,
       commitsAhead: null,
@@ -252,6 +259,7 @@ function buildAgentList(): AgentInfo[] {
         tmuxPane: pane.paneId,
         tmuxWindow: pane.windowId,
         jiraTicket: null,
+        status: undefined,
         pr: null,
         isOrphan: true,
         commitsAhead: null,
@@ -316,9 +324,26 @@ function stripMarkdown(text: string): string {
 // --- Card rendering ---
 
 const LABEL_W = 11;
-const STALE_STREAMING_MS = 2 * 60 * 1000; // 2 minutes
 
 interface CardRow { label: string; value: string; styleFn?: (s: string) => string }
+
+// Glyphs mirror the ones planned for the Phase 2 tmux status line (bin/cc-status),
+// so the vocabulary stays consistent across surfaces.
+function statusDisplay(status: CCStatus | undefined, theme: any): string {
+  switch (status) {
+    case "blocked":
+      return theme.fg("warning", "▲ blocked ");
+    case "working":
+      return theme.fg("warning", "● working ");
+    case "done":
+      return theme.fg("success", "✓ done ");
+    case "error":
+      return theme.fg("warning", "✕ error ");
+    case "idle":
+    default:
+      return theme.fg("muted", "○ idle ");
+  }
+}
 
 function rgb(r: number, g: number, b: number): (s: string) => string {
   return (s: string) => `\x1b[38;2;${r};${g};${b}m${s}\x1b[39m`;
@@ -368,18 +393,8 @@ function renderCard(agent: AgentInfo, theme: any, width: number, isSelected: boo
     ? (s: string) => theme.fg("accent", s)
     : (s: string) => theme.fg("dim", s);
 
-  // isStreaming is treated as stale if lastActivity is older than STALE_STREAMING_MS
-  const isActuallyStreaming =
-    agent.isStreaming &&
-    !!agent.lastActivity &&
-    Date.now() - new Date(agent.lastActivity).getTime() < STALE_STREAMING_MS;
-
   // --- Top border with inline status + repo (branch) ---
-  const statusText = agent.isOrphan
-    ? "  "
-    : isActuallyStreaming
-    ? theme.fg("warning", "● busy ")
-    : theme.fg("success", "○ idle ");
+  const statusText = agent.isOrphan ? "  " : statusDisplay(agent.status, theme);
   const headerLabel = agent.repoName
     ? agent.branch ? `${agent.repoName} (${agent.branch})` : agent.repoName
     : agent.branch || "(no branch)";
