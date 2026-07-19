@@ -48,6 +48,7 @@ const DONE_WINDOW_MS = 2 * 60 * 1000; // recently finished vs. truly idle
 const STATUS_REFRESH_MS = 10 * 1000; // repaint status on a timer even with no new pi events (see statusPoller below)
 
 type CCStatus = "blocked" | "working" | "done" | "idle" | "error";
+type CCRole = "worker" | "orchestrator";
 
 interface CCState {
   workspace: string;
@@ -63,6 +64,7 @@ interface CCState {
   tmuxWindow: string | undefined;
   jiraTicket: string | null;
   status: CCStatus;
+  role: CCRole;
 }
 
 // Single source of truth for status — every consumer (status line, picker,
@@ -212,6 +214,10 @@ export default function ccReporterExtension(pi: ExtensionAPI) {
       tmuxWindow: getTmuxWindowId(),
       jiraTicket: config.jiraTicket,
       status: "done", // placeholder — writeState() recomputes immediately below
+      // Phase 5 will use this to replace command-center.ts's myCwd !== workspace
+      // filter and add orchestrator-specific tools; for now it's just enough
+      // plumbing for cc-status (Phase 2) to render the ◆ orchestrator glyph.
+      role: process.env.CC_ROLE === "orchestrator" ? "orchestrator" : "worker",
     };
     writeState();
 

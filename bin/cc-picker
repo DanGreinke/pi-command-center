@@ -1,0 +1,83 @@
+#!/usr/bin/env node
+"use strict";
+/**
+ * cc-picker — tmux popup agent switcher, bound to `prefix + a` (see install.sh).
+ *
+ * Reads the same ~/.pi/agent/cc-state/*.json files as cc-status and shells
+ * out to `tmux display-menu` with one row per agent: glyph, display name,
+ * a number-key shortcut, jump via select-window/select-pane.
+ *
+ * This works from any pane at any time, including while an agent is
+ * mid-turn — tmux intercepts the input itself; pi never sees it. That's the
+ * property the rev-1 sidebar (pane-swap, keyboard focus fights) couldn't
+ * deliver. See the design doc's "What changed from rev 1".
+ *
+ * Dependency-free by design (see design doc open question #2): no pi-tui
+ * import, just child_process + our own _cc-lib. display-menu styling is
+ * crude (no true right-alignment) — that's accepted for v1; graduate to
+ * `display-popup -E` (optionally through fzf) if it feels cramped, per the
+ * design doc. Don't start there.
+ */
+
+const { spawnSync, execSync } = require("child_process");
+const { classify, readStates, displayName, GLYPH, CATEGORY_ORDER } = require("./_cc-lib");
+
+function currentPaneId() {
+  try {
+    return execSync("tmux display-message -p '#{pane_id}'", { encoding: "utf8", timeout: 2000 }).trim();
+  } catch {
+    return null;
+  }
+}
+
+// 1-9, then a, b, c, ... for the (unlikely) case of more than 9 agents.
+function keyFor(index) {
+  if (index < 9) return String(index + 1);
+  return String.fromCharCode("a".charCodeAt(0) + (index - 9));
+}
+
+// tmux command sequence (not a shell command — tmux's own parser handles
+// the quoting and the `;` command separator) that jumps to this agent.
+function selectCommand(state) {
+  const jumps = [];
+  if (state.tmuxWindow) jumps.push(`select-window -t '${state.tmuxWindow}'`);
+  if (state.tmuxPane) jumps.push(`select-pane -t '${state.tmuxPane}'`);
+  return jumps.join(" ; ");
+}
+
+function main() {
+  const buckets = classify(readStates());
+  const ordered = [];
+  for (const category of CATEGORY_ORDER) {
+    for (const state of buckets[category]) ordered.push({ state, category });
+  }
+
+  const args = ["display-menu", "-T", "Command Center"];
+
+  if (ordered.length === 0) {
+    args.push("No agents running", "", "");
+  } else {
+    // Key numbers must stay dense (1,2,3,...) for entries actually shown —
+    // increment only when we push a row, not by position in `ordered`, or a
+    // skipped entry (no live tmux target) leaves a gap in the numbering.
+    let shown = 0;
+    for (const { state, category } of ordered) {
+      const cmd = selectCommand(state);
+      if (!cmd) continue; // no live tmux pane/window to jump to — skip rather than show a dead entry
+      args.push(`${GLYPH[category]} ${displayName(state)}`, keyFor(shown), cmd);
+      shown++;
+    }
+  }
+
+  // "d" — open the /cc overlay in the pane the picker was invoked from, for
+  // full detail (PR, diff, shas, Jira). See design doc: "/cc overlay:
+  // demoted, not deleted."
+  const invokingPane = currentPaneId();
+  if (invokingPane) {
+    args.push("Open detail (/cc)", "d", `send-keys -t '${invokingPane}' '/cc' Enter`);
+  }
+
+  spawnSync("tmux", args, { stdio: "inherit" });
+}
+
+main();

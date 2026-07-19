@@ -6,6 +6,8 @@ A [pi coding agent](https://pi.dev/) extension that gives you a live TUI dashboa
 
 - See every agent's workspace, branch, PR, Jira ticket, and last activity at a glance
 - Distinguishes **blocked** (waiting on a permission/input prompt) from working, done, and idle — not just busy/idle
+- Always-visible **tmux status line** segment showing every agent's status at a glance, no keypress needed
+- **`prefix + a`** pops up a menu to jump straight to any agent's pane — works even mid-turn, since tmux intercepts the input before pi ever sees it
 - Color-coded commit status (green → yellow-green → yellow → amber → red)
 - Auto-refreshes every 5 seconds
 - Navigate cards with arrow keys; press Enter to jump to that agent's tmux pane/window
@@ -15,7 +17,8 @@ A [pi coding agent](https://pi.dev/) extension that gives you a live TUI dashboa
 ## Requirements
 
 - [pi coding agent](https://pi.dev/) with extension support
-- tmux (for pane/window navigation)
+- tmux (for pane/window navigation, the status line, and the `prefix + a` picker)
+- Node.js (already required to run pi itself — `bin/cc-status` and `bin/cc-picker` are plain, dependency-free Node scripts tmux calls directly)
 - `gh` CLI (optional — for PR display)
 
 ## Installation
@@ -72,6 +75,31 @@ Open the command center overlay from any pi session:
 | `r` | Refresh data immediately |
 | `q` / `Esc` | Close the command center |
 
+### Status line & picker (tmux)
+
+`install.sh` appends a small block to `~/.tmux.conf` (or `~/.config/tmux/tmux.conf`), marked with a `# pi-command-center (managed...)` comment so re-running install is safe. It:
+
+- Adds a status-right segment that refreshes every 2s and lists every agent, most urgent first:
+
+  ```
+  ◆ cc  ▲ oauth  ✕ csv-export  ● change-calc  ● harness  ○ readme  ⟳ 1 merged
+  ```
+
+  | Glyph | Meaning |
+  |---|---|
+  | `◆` | Orchestrator session (`CC_ROLE=orchestrator`) |
+  | `▲` | Blocked — waiting on a permission/input prompt |
+  | `✕` | Error |
+  | `●` | Working |
+  | `○` | Idle (or done) |
+  | `⟳ N merged` | Worktrees whose PR has merged and are ready for cleanup — populated by a future `cc-worktree status` cache file; the status line itself never calls `gh` |
+
+  On a narrow terminal it degrades: full names → glyphs only → per-category counts (`▲1 ✕1 ●2 ○1`).
+
+- Binds **`prefix + a`** to a popup menu (`tmux display-menu`) listing the same agents with number-key shortcuts that jump straight to that agent's pane, plus a `d` entry that sends `/cc` to whichever pane you opened the picker from. This works even while an agent is mid-turn, since tmux handles the keypress itself — pi never sees it.
+
+Both scripts only read `~/.pi/agent/cc-state/*.json`; they don't shell out to `git` or `gh`, so they stay cheap enough to poll every couple of seconds.
+
 ### Supervisor agent
 
 Open a dedicated pi session in its own tmux pane to act as a supervisor. It has access to three tools the model can call:
@@ -101,3 +129,5 @@ Each state file carries a computed `status`: `blocked`, `working`, `done`, or `i
 **`command-center.ts`** registers the `/cc` command. When opened, it reads all state files, cross-references live tmux panes (to pick up non-pi terminals as "orphan" cards), fetches open PRs via `gh`, and renders the full-screen dashboard.
 
 **`cc-supervisor.ts`** registers the `list_agents`, `get_agent_detail`, and `send_to_agent` tools in every pi session. These are most useful in a dedicated supervisor session but are available everywhere.
+
+**`bin/cc-status`** and **`bin/cc-picker`** are standalone Node scripts (no npm dependencies) that tmux invokes directly — `cc-status` via `#()` in `status-right`, `cc-picker` via `bind-key a run-shell`. Both read the same `~/.pi/agent/cc-state/*.json` files as the extensions above through a shared `bin/_cc-lib.js`, so there's one definition of "what does this agent's status mean" across the overlay, the status line, and the picker. Setting `CC_ROLE=orchestrator` before starting a pi session marks it as the orchestrator for the `◆` glyph — the rest of the orchestrator-specific tooling (auto-start, dedicated tools) is future work.

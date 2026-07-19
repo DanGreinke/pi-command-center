@@ -34,6 +34,40 @@ for file in cc-reporter.ts command-center.ts cc-supervisor.ts; do
   echo "Linked $file"
 done
 
+chmod +x "$REPO_DIR/bin/cc-status" "$REPO_DIR/bin/cc-picker" 2>/dev/null || true
+
+# tmux status-right segment + prefix-a popup picker (design doc Phase 2).
+# Scripts are referenced directly from $REPO_DIR — no symlinking needed,
+# tmux doesn't have a fixed "look here" directory the way pi does.
+if command -v tmux >/dev/null 2>&1; then
+  TMUX_CONF="$HOME/.tmux.conf"
+  if [ ! -f "$TMUX_CONF" ] && [ -f "$HOME/.config/tmux/tmux.conf" ]; then
+    TMUX_CONF="$HOME/.config/tmux/tmux.conf"
+  fi
+
+  MARKER="# pi-command-center (managed — see $REPO_DIR/install.sh)"
+  if [ -f "$TMUX_CONF" ] && grep -qF "$MARKER" "$TMUX_CONF" 2>/dev/null; then
+    echo "tmux.conf already wired up ($TMUX_CONF) — skipping."
+  else
+    {
+      echo ""
+      echo "$MARKER"
+      echo "set -g status-interval 2"
+      echo "set -g status-right '#($REPO_DIR/bin/cc-status #{client_width})'"
+      echo "bind-key a run-shell \"$REPO_DIR/bin/cc-picker\""
+    } >> "$TMUX_CONF"
+    echo "Added status line + prefix-a picker binding to $TMUX_CONF"
+    if [ -n "${TMUX:-}" ]; then
+      tmux source-file "$TMUX_CONF" && echo "Reloaded tmux config."
+    else
+      echo "Reload with: tmux source-file $TMUX_CONF (or restart tmux)"
+    fi
+  fi
+else
+  echo "tmux not found — skipping status line / picker keybind setup."
+fi
+
 echo ""
 echo "Done. Restart pi for the extensions to load."
+echo "Prefix + a opens the agent picker; the status-right segment shows live status."
 echo "To update: cd $REPO_DIR && git pull"
