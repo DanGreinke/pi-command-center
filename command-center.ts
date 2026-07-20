@@ -337,8 +337,14 @@ function buildBaseAgents(): AgentInfo[] {
     });
   }
 
+  // Multiple plain (non-pi) tmux panes commonly sit in the same directory
+  // (e.g. one for editing, one for running tests) — collapse them to a
+  // single orphan card per path rather than one per pane.
+  const seenOrphanPaths = new Set<string>();
   for (const pane of panes) {
     if (!stateByPath.has(pane.path)) {
+      if (seenOrphanPaths.has(pane.path)) continue;
+      seenOrphanPaths.add(pane.path);
       const branch = getGitBranch(pane.path);
       if (!branch) continue;
       const root = getRepoRoot(pane.path);
@@ -708,11 +714,14 @@ export default function commandCenterExtension(pi: ExtensionAPI) {
               }
               if (matchesKey(data, Key.enter)) {
                 const agent = agents[selectedIndex];
-                if (agent?.tmuxPane) {
-                  if (agent.tmuxWindow) {
-                    spawnSync("tmux", ["select-window", "-t", agent.tmuxWindow], { timeout: 2000 });
-                  }
-                  const result = spawnSync("tmux", ["select-pane", "-t", agent.tmuxPane], { timeout: 2000 });
+                // switch-client's -t also accepts a pane/window target, in which case
+                // it changes session, window, AND pane in one shot — unlike
+                // select-window/select-pane, which only affect state within a
+                // session and silently no-op when the target lives in a session the
+                // client isn't currently attached to.
+                const target = agent?.tmuxPane ?? agent?.tmuxWindow;
+                if (target) {
+                  const result = spawnSync("tmux", ["switch-client", "-t", target], { timeout: 2000 });
                   if (result.status !== 0) {
                     ctx.ui.notify("Could not focus tmux pane", "error");
                   }

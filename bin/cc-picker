@@ -36,13 +36,14 @@ function keyFor(index) {
   return String.fromCharCode("a".charCodeAt(0) + (index - 9));
 }
 
-// tmux command sequence (not a shell command — tmux's own parser handles
-// the quoting and the `;` command separator) that jumps to this agent.
+// tmux command that jumps to this agent. switch-client's -t also accepts a
+// pane/window target, in which case it changes session, window, AND pane in
+// one shot — unlike select-window/select-pane, which only affect state
+// within the current session and silently no-op when the agent's pane lives
+// in a session the client isn't currently attached to.
 function selectCommand(state) {
-  const jumps = [];
-  if (state.tmuxWindow) jumps.push(`select-window -t '${state.tmuxWindow}'`);
-  if (state.tmuxPane) jumps.push(`select-pane -t '${state.tmuxPane}'`);
-  return jumps.join(" ; ");
+  const target = state.tmuxPane || state.tmuxWindow;
+  return target ? `switch-client -t '${target}'` : "";
 }
 
 function main() {
