@@ -34,7 +34,7 @@ for file in cc-reporter.ts command-center.ts cc-supervisor.ts; do
   echo "Linked $file"
 done
 
-chmod +x "$REPO_DIR/bin/cc-status" "$REPO_DIR/bin/cc-picker" 2>/dev/null || true
+chmod +x "$REPO_DIR/bin/cc-status" "$REPO_DIR/bin/cc-picker" "$REPO_DIR/bin/cc-worktree" 2>/dev/null || true
 
 # tmux status-right segment + prefix-a popup picker (design doc Phase 2).
 # Scripts are referenced directly from $REPO_DIR — no symlinking needed,
@@ -70,4 +70,6 @@ fi
 echo ""
 echo "Done. Restart pi for the extensions to load."
 echo "Prefix + a opens the agent picker; the status-right segment shows live status."
+echo "Worktree lifecycle:  $REPO_DIR/bin/cc-worktree new|status|done"
+echo "  (add $REPO_DIR/bin to your PATH to call it as just 'cc-worktree')"
 echo "To update: cd $REPO_DIR && git pull"
