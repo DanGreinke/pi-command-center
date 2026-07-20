@@ -1,0 +1,83 @@
+#!/usr/bin/env node
+"use strict";
+/**
+ * cc-status — tmux status-right segment.
+ *
+ * Reads ~/.pi/agent/cc-state/*.json only — filesystem, no git, no gh (that's
+ * command-center.ts's and the future cc-worktree's job). Prints one line for
+ * tmux's `#()` status-right expansion. See install.sh for the .tmux.conf
+ * wiring this expects:
+ *
+ *   set -g status-interval 2
+ *   set -g status-right '#(<repo>/bin/cc-status #{client_width})'
+ *
+ * Example output (full tier):
+ *   ◆ cc  ▲ oauth  ✕ csv-export  ● change-calc  ● harness  ○ readme  ⟳ 1 merged
+ *
+ * Usage: cc-status [client_width]
+ *   client_width — tmux's #{client_width}, used to degrade the segment on
+ *   narrow terminals: full names -> glyphs only -> counts. Omit (or pass a
+ *   non-numeric value) to always render the full tier, e.g. for manual runs.
+ */
+
+const { classify, readStates, readMergedCount, displayName, GLYPH, styled, CATEGORY_ORDER } = require("./_cc-lib");
+
+const FULL_WIDTH_MIN = 100;
+const GLYPHS_WIDTH_MIN = 60;
+
+function renderFull(buckets, mergedCount) {
+  const parts = [];
+  for (const category of CATEGORY_ORDER) {
+    for (const s of buckets[category]) {
+      parts.push(styled(category, `${GLYPH[category]} ${displayName(s)}`));
+    }
+  }
+  if (mergedCount > 0) parts.push(styled("merged", `${GLYPH.merged} ${mergedCount} merged`));
+  return parts.join("  ");
+}
+
+function renderGlyphsOnly(buckets, mergedCount) {
+  const parts = [];
+  for (const category of CATEGORY_ORDER) {
+    for (const _s of buckets[category]) {
+      parts.push(styled(category, GLYPH[category]));
+    }
+  }
+  if (mergedCount > 0) parts.push(styled("merged", `${GLYPH.merged}${mergedCount}`));
+  return parts.join(" ");
+}
+
+function renderCounts(buckets, mergedCount) {
+  const parts = [];
+  for (const category of CATEGORY_ORDER) {
+    const n = buckets[category].length;
+    if (n > 0) parts.push(styled(category, `${GLYPH[category]}${n}`));
+  }
+  if (mergedCount > 0) parts.push(styled("merged", `${GLYPH.merged}${mergedCount}`));
+  return parts.join(" ");
+}
+
+function main() {
+  const clientWidth = parseInt(process.argv[2], 10);
+  const width = Number.isFinite(clientWidth) ? clientWidth : Infinity;
+
+  const buckets = classify(readStates());
+  const mergedCount = readMergedCount();
+
+  const totalAgents = CATEGORY_ORDER.reduce((n, c) => n + buckets[c].length, 0);
+  if (totalAgents === 0 && mergedCount === 0) {
+    process.stdout.write("");
+    return;
+  }
+
+  const line =
+    width >= FULL_WIDTH_MIN
+      ? renderFull(buckets, mergedCount)
+      : width >= GLYPHS_WIDTH_MIN
+      ? renderGlyphsOnly(buckets, mergedCount)
+      : renderCounts(buckets, mergedCount);
+
+  process.stdout.write(line);
+}
+
+main();

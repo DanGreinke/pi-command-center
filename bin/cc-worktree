@@ -1,0 +1,414 @@
+#!/usr/bin/env node
+"use strict";
+/**
+ * cc-worktree — worktree lifecycle CLI (design doc Phase 3).
+ *
+ * A standalone CLI, not extension-internal logic: usable from a shell,
+ * testable without pi, and shared verbatim by the orchestrator's tools
+ * (Phase 5 wraps these subcommands rather than reimplementing them).
+ *
+ * Dependency-free by design, like bin/cc-status and bin/cc-picker — plain
+ * CommonJS + child_process, no npm install, no pi-tui import.
+ *
+ *   cc-worktree new <feature>     branch + worktree + agent, one step
+ *   cc-worktree status            per-worktree git/PR state (+ writes the
+ *                                 ⟳ merged cache that cc-status reads)
+ *   cc-worktree done <feature>    verified cleanup (refuses unless the PR is
+ *                                 merged, the tree is clean, and the agent
+ *                                 isn't working) — never an unattended reaper
+ *
+ * Conventions (design doc Phase 3):
+ *   branch        feat/<feature>
+ *   worktree      $CC_WT_DIR/<feature>   (default ~/wt/<feature>)
+ *   tmux window   <feature>
+ * The feature slug is the identity everywhere; the workspace path is the
+ * identity key, names are display only.
+ */
+
+const { execFileSync, spawnSync } = require("child_process");
+const {
+  existsSync,
+  mkdirSync,
+  copyFileSync,
+  readFileSync,
+  writeFileSync,
+  statSync,
+} = require("fs");
+const { homedir } = require("os");
+const { join, basename } = require("path");
+
+const WT_DIR = process.env.CC_WT_DIR || join(homedir(), "wt");
+const CC_STATE_DIR = join(homedir(), ".pi/agent/cc-state");
+const CC_WORKTREE_CACHE = join(homedir(), ".pi/agent/cc-worktree-status.json");
+const BRANCH_PREFIX = "feat/";
+
+// Untracked files a fresh worktree won't inherit but usually needs. Kept
+// deliberately tiny (design doc open question #3 — YAGNI until a second repo
+// needs a real .cc-worktree hook file). Copied best-effort from the source
+// repo root if present.
+const UNTRACKED_CONFIG = [".env", ".env.local", ".env.development", ".envrc"];
+
+// Heartbeat window — keep in sync with bin/_cc-lib.js. Used only to decide
+// whether a state file represents a live agent when `done` checks status.
+const HEARTBEAT_STALE_MS = 30 * 1000;
+
+// ---- small helpers ---------------------------------------------------------
+
+function die(msg) {
+  process.stderr.write(`cc-worktree: ${msg}\n`);
+  process.exit(1);
+}
+
+function info(msg) {
+  process.stdout.write(`${msg}\n`);
+}
+
+// Run git, capturing stdout. `--no-optional-locks` so we never contend with an
+// agent's own git operations in the same repo (design doc Phase 4.3).
+function git(args, opts = {}) {
+  return execFileSync("git", ["--no-optional-locks", ...args], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    ...opts,
+  }).trim();
+}
+
+// git that returns {ok, out} instead of throwing, for probes.
+function tryGit(args, opts = {}) {
+  try {
+    return { ok: true, out: git(args, opts) };
+  } catch (err) {
+    return { ok: false, out: (err.stderr || err.stdout || String(err.message || err)).toString().trim() };
+  }
+}
+
+function hasCommand(cmd) {
+  // Single shell string (not an args array) to avoid Node's DEP0190 warning.
+  // `cmd` is always an internal literal (gh/npm/pnpm/yarn), never user input.
+  return spawnSync(`command -v ${cmd}`, { shell: true, stdio: "ignore" }).status === 0;
+}
+
+// Mirrors cc-reporter.ts workspaceKey() so we can find an agent's state file
+// from its worktree path.
+function workspaceKey(cwd) {
+  return cwd.replace(/^\//, "").replace(/\//g, "_");
+}
+
+function readAgentState(worktreePath) {
+  const path = join(CC_STATE_DIR, workspaceKey(worktreePath) + ".json");
+  try {
+    if (Date.now() - statSync(path).mtimeMs > HEARTBEAT_STALE_MS) return null; // stale = dead agent
+    return JSON.parse(readFileSync(path, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function slug(feature) {
+  const s = String(feature || "").trim().replace(/^feat\//, "");
+  if (!s || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(s)) {
+    die(`invalid feature name "${feature}" — use letters, digits, . _ - (no slashes or spaces)`);
+  }
+  return s;
+}
+
+function repoRoot() {
+  const r = tryGit(["rev-parse", "--show-toplevel"]);
+  if (!r.ok) die("not inside a git repository");
+  return r.out;
+}
+
+// ---- gh (PR state) ---------------------------------------------------------
+
+// Returns { state, mergedAt, mergeStateStatus } or null when gh is unavailable
+// or the branch has no PR. Never throws — PR state is best-effort everywhere.
+function prState(branch, cwd) {
+  if (!hasCommand("gh")) return null;
+  const r = spawnSync(
+    "gh",
+    ["pr", "view", branch, "--json", "state,mergedAt,mergeStateStatus"],
+    { cwd, encoding: "utf8", timeout: 8000 },
+  );
+  if (r.status !== 0 || !r.stdout) return null;
+  try {
+    return JSON.parse(r.stdout);
+  } catch {
+    return null;
+  }
+}
+
+// ---- worktree enumeration --------------------------------------------------
+
+// Parses `git worktree list --porcelain` into [{path, branch}], skipping the
+// main working tree (the first entry) and detached/bare entries.
+function listWorktrees(cwd) {
+  const r = tryGit(["worktree", "list", "--porcelain"], { cwd });
+  if (!r.ok) return [];
+  const trees = [];
+  let cur = null;
+  for (const line of r.out.split("\n")) {
+    if (line.startsWith("worktree ")) {
+      if (cur) trees.push(cur);
+      cur = { path: line.slice("worktree ".length).trim(), branch: null };
+    } else if (line.startsWith("branch ") && cur) {
+      cur.branch = line.slice("branch ".length).trim().replace(/^refs\/heads\//, "");
+    }
+  }
+  if (cur) trees.push(cur);
+  // First entry is the main worktree — the source repo, not a feature tree.
+  return trees.slice(1).filter((t) => t.branch);
+}
+
+// ============================================================================
+// cc-worktree new <feature>
+// ============================================================================
+
+function cmdNew(args) {
+  const noInstall = args.includes("--no-install");
+  const positional = args.filter((a) => !a.startsWith("-"));
+  const feature = slug(positional[0]);
+  const branch = BRANCH_PREFIX + feature;
+  const wtPath = join(WT_DIR, feature);
+
+  const root = repoRoot();
+
+  // Refuse to clobber. -d never -D anywhere; here we just refuse.
+  if (tryGit(["show-ref", "--verify", "--quiet", "refs/heads/" + branch]).ok) {
+    die(`branch ${branch} already exists`);
+  }
+  if (existsSync(wtPath)) die(`worktree path already exists: ${wtPath}`);
+
+  mkdirSync(WT_DIR, { recursive: true });
+
+  // Branch from current HEAD, then attach a worktree to it.
+  info(`Creating branch ${branch} from HEAD…`);
+  const b = tryGit(["branch", branch]);
+  if (!b.ok) die(`git branch failed: ${b.out}`);
+
+  info(`Adding worktree ${wtPath}…`);
+  const w = tryGit(["worktree", "add", wtPath, branch]);
+  if (!w.ok) {
+    tryGit(["branch", "-D", branch]); // roll back the branch we just made
+    die(`git worktree add failed: ${w.out}`);
+  }
+
+  // Copy untracked config the new tree can't inherit (best-effort).
+  const copied = [];
+  for (const name of UNTRACKED_CONFIG) {
+    const src = join(root, name);
+    if (existsSync(src)) {
+      try {
+        copyFileSync(src, join(wtPath, name));
+        copied.push(name);
+      } catch {}
+    }
+  }
+  if (copied.length) info(`Copied config: ${copied.join(", ")}`);
+
+  // Package install (best-effort, skippable). Only JS ecosystems for now —
+  // other stacks are YAGNI until a second repo needs them (open question #3).
+  if (!noInstall) runInstall(wtPath);
+
+  // Spawn the agent in a new tmux window. CC_ROLE=worker so the reporter tags
+  // it correctly; window/worktree/display name all = feature.
+  if (process.env.TMUX) {
+    info(`Opening tmux window "${feature}" with pi…`);
+    const t = spawnSync(
+      "tmux",
+      ["new-window", "-c", wtPath, "-n", feature, "-e", "CC_ROLE=worker", "pi"],
+      { stdio: "inherit" },
+    );
+    if (t.status !== 0) info(`  (tmux new-window failed — start pi manually in ${wtPath})`);
+  } else {
+    info(`Not in tmux — start the agent yourself:  (cd ${wtPath} && CC_ROLE=worker pi)`);
+  }
+
+  info(`\nReady: ${feature}  [${branch}]  ${wtPath}`);
+}
+
+function runInstall(wtPath) {
+  const detect = [
+    ["pnpm-lock.yaml", "pnpm", ["install"]],
+    ["yarn.lock", "yarn", ["install"]],
+    ["package-lock.json", "npm", ["install"]],
+    ["package.json", "npm", ["install"]], // no lockfile, but it's a node repo
+  ];
+  for (const [marker, cmd, cmdArgs] of detect) {
+    if (existsSync(join(wtPath, marker))) {
+      if (!hasCommand(cmd)) {
+        info(`  (${marker} present but ${cmd} not installed — skipping install)`);
+        return;
+      }
+      info(`Installing dependencies (${cmd} ${cmdArgs.join(" ")})…`);
+      const r = spawnSync(cmd, cmdArgs, { cwd: wtPath, stdio: "inherit" });
+      if (r.status !== 0) info(`  (${cmd} install exited ${r.status} — continuing anyway)`);
+      return;
+    }
+  }
+}
+
+// ============================================================================
+// cc-worktree status
+// ============================================================================
+
+function cmdStatus() {
+  const cwd = process.cwd();
+  const root = repoRoot();
+  const trees = listWorktrees(root);
+
+  // Refresh remote tracking refs once, best-effort, so ahead/behind is current.
+  tryGit(["fetch", "--quiet", "--all"], { cwd: root });
+
+  let mergedCount = 0;
+  const rows = [];
+  for (const tree of trees) {
+    const branch = tree.branch;
+    const localSha = tryGit(["rev-parse", "--short", branch], { cwd: root }).out || "-";
+    const upstream = tryGit(["rev-parse", "--abbrev-ref", branch + "@{upstream}"], { cwd: root });
+    let ahead = "-";
+    let behind = "-";
+    if (upstream.ok) {
+      const counts = tryGit(["rev-list", "--left-right", "--count", branch + "..." + upstream.out], { cwd: root });
+      if (counts.ok) {
+        const [a, b] = counts.out.split(/\s+/);
+        ahead = a;
+        behind = b;
+      }
+    }
+    const pr = prState(branch, tree.path);
+    const prLabel = !pr ? (hasCommand("gh") ? "none" : "gh?") : pr.state.toLowerCase();
+    if (pr && pr.state === "MERGED") mergedCount += 1;
+
+    const agent = readAgentState(tree.path);
+    rows.push({
+      feature: basename(tree.path),
+      branch,
+      localSha,
+      upstream: upstream.ok ? upstream.out : "(none)",
+      ahead,
+      behind,
+      pr: prLabel,
+      agent: agent ? agent.status : "—",
+    });
+  }
+
+  // Human-readable table.
+  if (rows.length === 0) {
+    info("No feature worktrees.");
+  } else {
+    const header = ["FEATURE", "BRANCH", "SHA", "AHEAD", "BEHIND", "PR", "AGENT"];
+    const widths = header.map((h) => h.length);
+    const cells = rows.map((r) => [r.feature, r.branch, r.localSha, String(r.ahead), String(r.behind), r.pr, r.agent]);
+    for (const row of cells) row.forEach((c, i) => (widths[i] = Math.max(widths[i], c.length)));
+    const fmt = (row) => row.map((c, i) => c.padEnd(widths[i])).join("  ");
+    info(fmt(header));
+    for (const row of cells) info(fmt(row));
+  }
+
+  // Cache for cc-status's ⟳ merged segment. Contract (bin/_cc-lib.js):
+  // { mergedCount: number, updatedAt: string }.
+  try {
+    mkdirSync(join(homedir(), ".pi/agent"), { recursive: true });
+    writeFileSync(CC_WORKTREE_CACHE, JSON.stringify({ mergedCount, updatedAt: new Date().toISOString() }, null, 2));
+  } catch {}
+  if (mergedCount > 0) info(`\n⟳ ${mergedCount} merged — ready to clean up (cc-worktree done <feature>)`);
+}
+
+// ============================================================================
+// cc-worktree done <feature> — verified, not automatic
+// ============================================================================
+
+function cmdDone(args) {
+  const force = args.includes("--force"); // skip the PR-merged gate only; never skips the dirty gate
+  const positional = args.filter((a) => !a.startsWith("-"));
+  const feature = slug(positional[0]);
+  const branch = BRANCH_PREFIX + feature;
+  const wtPath = join(WT_DIR, feature);
+  const root = repoRoot();
+
+  if (!existsSync(wtPath)) die(`no worktree at ${wtPath}`);
+
+  // Gate 1 — PR must be MERGED. gh missing or PR absent → refuse (unless
+  // --force), because we can't verify the work landed.
+  const pr = prState(branch, wtPath);
+  if (!force) {
+    if (!hasCommand("gh")) {
+      die(`cannot verify PR state (gh not installed). Re-run with --force only if you're sure ${branch} merged.`);
+    }
+    if (!pr) die(`no PR found for ${branch} — refusing. (Open/merge it first, or --force.)`);
+    if (pr.state !== "MERGED") die(`PR for ${branch} is ${pr.state}, not MERGED — refusing.`);
+  }
+
+  // Gate 2 — worktree must be clean. Never skipped: this is the gate that
+  // protects uncommitted post-merge work, stashes, untracked scratch.
+  const dirty = tryGit(["status", "--porcelain"], { cwd: wtPath });
+  if (!dirty.ok) die(`could not check worktree status: ${dirty.out}`);
+  if (dirty.out) {
+    die(`worktree ${wtPath} has uncommitted changes — refusing:\n${dirty.out}`);
+  }
+
+  // Gate 3 — agent must not be actively working.
+  const agent = readAgentState(wtPath);
+  if (agent && agent.status === "working") {
+    die(`agent in ${feature} is still working — refusing. Let it finish or stop it first.`);
+  }
+
+  // Act. tmux window first (its name == feature), then worktree, then branch.
+  if (process.env.TMUX) {
+    const k = spawnSync("tmux", ["kill-window", "-t", feature], { stdio: "ignore" });
+    if (k.status === 0) info(`Closed tmux window ${feature}.`);
+  }
+
+  const rm = tryGit(["worktree", "remove", wtPath]);
+  if (!rm.ok) die(`git worktree remove failed: ${rm.out}`);
+  info(`Removed worktree ${wtPath}.`);
+
+  // -d, never -D: git refuses if the branch isn't merged into its upstream or
+  // HEAD, a last backstop even past the PR gate. Delete-on-merge handles the
+  // remote branch (design decision — cc-worktree doesn't push a deletion).
+  const del = tryGit(["branch", "-d", branch]);
+  if (!del.ok) {
+    info(`Worktree removed, but couldn't delete ${branch}: ${del.out}`);
+    info(`If you're sure, run:  git branch -D ${branch}`);
+  } else {
+    info(`Deleted branch ${branch}.`);
+  }
+
+  info(`\nDone: ${feature} cleaned up.`);
+}
+
+// ---- dispatch --------------------------------------------------------------
+
+function usage() {
+  info(
+    [
+      "cc-worktree — worktree lifecycle",
+      "",
+      "  cc-worktree new <feature> [--no-install]   branch + worktree + pi agent",
+      "  cc-worktree status                          per-worktree git/PR state",
+      "  cc-worktree done <feature> [--force]        verified cleanup",
+      "",
+      `worktrees live under ${WT_DIR} (override with $CC_WT_DIR)`,
+    ].join("\n"),
+  );
+}
+
+function main() {
+  const [cmd, ...rest] = process.argv.slice(2);
+  switch (cmd) {
+    case "new":
+      return cmdNew(rest);
+    case "status":
+      return cmdStatus();
+    case "done":
+      return cmdDone(rest);
+    case "-h":
+    case "--help":
+    case undefined:
+      return usage();
+    default:
+      die(`unknown command "${cmd}" — try: new | status | done`);
+  }
+}
+
+main();
