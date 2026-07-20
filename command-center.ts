@@ -33,6 +33,7 @@ const CARD_GAP = 1;
 // Computed and written by cc-reporter.ts on every state write — this overlay
 // reads it rather than re-deriving it from isStreaming/lastActivity.
 type CCStatus = "blocked" | "working" | "done" | "idle" | "error";
+type CCRole = "worker" | "orchestrator";
 
 interface CCState {
   workspace: string;
@@ -48,6 +49,7 @@ interface CCState {
   tmuxWindow: string | undefined;
   jiraTicket: string | null;
   status: CCStatus | undefined; // undefined only for state files written before Phase 1
+  role: CCRole | undefined; // undefined for pre-Phase-5 files and orphan panes
 }
 
 interface PRInfo {
@@ -71,6 +73,7 @@ interface AgentInfo {
   tmuxWindow: string | undefined;
   jiraTicket: string | null;
   status: CCStatus | undefined; // undefined for orphan (non-pi) tmux panes
+  role: CCRole | undefined;
   pr: PRInfo | null;
   isOrphan: boolean;
   commitsAhead: number | null;
@@ -242,6 +245,7 @@ function buildAgentList(): AgentInfo[] {
       tmuxWindow,
       jiraTicket: state.jiraTicket,
       status: state.status ?? "idle",
+      role: state.role,
       pr: null,
       isOrphan: false,
       commitsAhead: null,
@@ -270,6 +274,7 @@ function buildAgentList(): AgentInfo[] {
         tmuxWindow: pane.windowId,
         jiraTicket: null,
         status: undefined,
+        role: undefined,
         pr: null,
         isOrphan: true,
         commitsAhead: null,
@@ -476,6 +481,9 @@ export default function commandCenterExtension(pi: ExtensionAPI) {
         (tui, theme, _kb, done) => {
           const myCwd = ctx.cwd;
           let agents: AgentInfo[] = [];
+          // The overlay is the worker inspector. Hide the session hosting it
+          // (myCwd) and the orchestrator (shown as ◆ in the status line, not a
+          // worker card) — role-based identity per design doc Phase 5.3.
           let selectedIndex = 0;
           let scrollOffset = 0;
           let refreshTimer: ReturnType<typeof setInterval> | null = null;
@@ -483,7 +491,7 @@ export default function commandCenterExtension(pi: ExtensionAPI) {
 
           function refresh() {
             const prev = agents[selectedIndex];
-            agents = buildAgentList().filter((a) => a.workspace !== myCwd);
+            agents = buildAgentList().filter((a) => a.workspace !== myCwd && a.role !== "orchestrator");
 
             // Try to preserve selection by matching workspace path
             if (prev) {

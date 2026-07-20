@@ -111,21 +111,28 @@ Both scripts only read `~/.pi/agent/cc-state/*.json`; they don't shell out to `g
 | `cc-worktree status` | Prints a per-worktree table (branch, sha, ahead/behind, PR state, live agent status) for the current repo, and writes the `⟳ N merged` cache the status line reads. |
 | `cc-worktree done <feature>` | **Verified** cleanup, never an unattended reaper. Refuses unless the PR is `MERGED` (via `gh`), the worktree is clean (no uncommitted or untracked changes), and the agent isn't actively working. Then closes the tmux window, removes the worktree, and deletes the branch with `git branch -d` (never `-D`). The remote branch is left to GitHub's delete-on-merge setting. `--force` skips only the PR-merged gate; the clean-tree gate is never skipped. |
 
-### Supervisor agent
+### Orchestrator agent
 
-Open a dedicated pi session in its own tmux pane to act as a supervisor. It has access to three tools the model can call:
+Start a dedicated pi session with `CC_ROLE=orchestrator` (e.g. as tmux window 0) to act as an always-present orchestrator. It has access to these tools the model can call:
 
 | Tool | What it does |
 |---|---|
-| `list_agents` | Summarize all running agent sessions — workspace, branch, status, Jira ticket, last activity |
+| `list_agents` | Summarize all running **worker** agents — workspace, branch, status, **PR state**, Jira ticket, last activity. The orchestrator session itself is excluded. |
 | `get_agent_detail` | Full state for a specific workspace |
 | `send_to_agent` | Inject a message into another agent's chat as a user turn |
+| `spawn_agent` | Open a pi agent in a new tmux window in an existing directory |
+| `create_worktree_agent` | Branch + worktree + agent in one step — wraps `cc-worktree new` |
+| `cleanup_worktree` | Verified teardown after a PR merges — wraps `cc-worktree done` |
 
-**Example prompts in the supervisor session:**
+The worktree tools are thin wrappers over `bin/cc-worktree`, so the orchestrator and a human at the shell share one code path. Orchestrator tools only ever read the structured `cc-state` files — they never scrape another agent's terminal, so a message to a worker arrives as a normal user turn (via the inbox), not a simulated keystroke.
 
-- *"What is everyone working on right now?"*
-- *"Tell the change-calculator agent to write unit tests for the core module"*
-- *"Summarize the status of all agents and flag anything that looks stuck"*
+Identity is by the `CC_ROLE` env var: start the orchestrator session with `CC_ROLE=orchestrator` (workers are the default). The reporter tags the state file accordingly, which is how `list_agents` and the `/cc` overlay exclude the orchestrator from the worker list, and how the status line gives it the `◆` glyph.
+
+**Example prompts in the orchestrator session:**
+
+- *"What is everyone working on right now, and is anything blocked?"*
+- *"Spin up a worktree agent for the oauth-refresh feature and tell it to start on the token store"*
+- *"Which branches are merged and ready to clean up? Clean up the ones that are."*
 
 When `send_to_agent` is called, the message is written to a per-workspace inbox file. The target agent's `cc-reporter` picks it up within 500ms and injects it as a new user turn — queued after the current task if the agent is busy.
 
@@ -139,8 +146,8 @@ Each state file carries a computed `status`: `blocked`, `working`, `done`, or `i
 
 **`command-center.ts`** registers the `/cc` command. When opened, it reads all state files, cross-references live tmux panes (to pick up non-pi terminals as "orphan" cards), fetches open PRs via `gh`, and renders the full-screen dashboard.
 
-**`cc-supervisor.ts`** registers the `list_agents`, `get_agent_detail`, and `send_to_agent` tools in every pi session. These are most useful in a dedicated supervisor session but are available everywhere.
+**`cc-supervisor.ts`** registers the orchestrator tools — `list_agents`, `get_agent_detail`, `send_to_agent`, `spawn_agent`, `create_worktree_agent`, `cleanup_worktree` — in every pi session. They're most useful in a session started with `CC_ROLE=orchestrator` but are available everywhere. `list_agents` attaches PR state (best-effort via `gh`) and excludes the orchestrator itself; the two worktree tools shell out to `bin/cc-worktree` so there's a single lifecycle code path for the orchestrator and the shell.
 
 **`bin/cc-worktree`** is a standalone Node CLI (no npm dependencies, no pi dependency) implementing the worktree lifecycle described under [Usage](#worktree-lifecycle-cc-worktree). It's deliberately outside the extensions so it works from a plain shell and can be wrapped verbatim by the orchestrator's tools — one code path for both. It reads the same `cc-state` files to check an agent's status before cleanup and writes the `⟳ merged` cache the status line reads.
 
-**`bin/cc-status`** and **`bin/cc-picker`** are standalone Node scripts (no npm dependencies) that tmux invokes directly — `cc-status` via `#()` in `status-right`, `cc-picker` via `bind-key a run-shell`. Both read the same `~/.pi/agent/cc-state/*.json` files as the extensions above through a shared `bin/_cc-lib.js`, so there's one definition of "what does this agent's status mean" across the overlay, the status line, and the picker. Setting `CC_ROLE=orchestrator` before starting a pi session marks it as the orchestrator for the `◆` glyph — the rest of the orchestrator-specific tooling (auto-start, dedicated tools) is future work.
+**`bin/cc-status`** and **`bin/cc-picker`** are standalone Node scripts (no npm dependencies) that tmux invokes directly — `cc-status` via `#()` in `status-right`, `cc-picker` via `bind-key a run-shell`. Both read the same `~/.pi/agent/cc-state/*.json` files as the extensions above through a shared `bin/_cc-lib.js`, so there's one definition of "what does this agent's status mean" across the overlay, the status line, and the picker. Setting `CC_ROLE=orchestrator` before starting a pi session marks it as the orchestrator (the `◆` glyph, and exclusion from the worker list). Auto-starting/pinning that session as tmux window 0 is left to your own tmux setup — the extensions don't spawn it for you.
