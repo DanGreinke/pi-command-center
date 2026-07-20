@@ -136,7 +136,7 @@ export default function ccSupervisorExtension(pi: ExtensionAPI) {
     name: "list_agents",
     label: "List Agents",
     description:
-      "List all running pi worker agents with their current status, branch, PR state, Jira ticket, and most recent activity summary. " +
+      "List all running pi worker agents with their current status, branch, PR state, and most recent activity summary. " +
       'status is one of "blocked" (waiting on a permission/input prompt — needs a human), "working", "done" (finished a turn recently), or "idle". ' +
       "pr is the GitHub PR state for the agent's branch (OPEN / MERGED / CLOSED) or null if there is no PR (or gh is unavailable) — use it to answer \"what's ready to merge?\" " +
       "Call this to get an overview of what all agents are working on, or to answer questions like \"who's blocked?\" " +
@@ -159,7 +159,6 @@ export default function ccSupervisorExtension(pi: ExtensionAPI) {
         pr: prs[i] ? prs[i]!.state : null,
         prUrl: prs[i]?.url ?? null,
         lastActive: relativeTime(s.lastActivity),
-        jiraTicket: s.jiraTicket ?? null,
         summary: s.lastSummary || "(no summary yet)",
       }));
       return {
@@ -191,7 +190,6 @@ export default function ccSupervisorExtension(pi: ExtensionAPI) {
         branch: state.branch || "(none)",
         status: agentStatus(state),
         lastActive: relativeTime(state.lastActivity),
-        jiraTicket: state.jiraTicket ?? null,
         summary: state.lastSummary || "(no summary yet)",
         sessionId: state.sessionId,
       };
@@ -347,6 +345,63 @@ export default function ccSupervisorExtension(pi: ExtensionAPI) {
         workspace: wtPath,
         confirmed: false,
       });
+    },
+  });
+
+  // Human-facing slash commands over the same CLI the tools wrap — one code
+  // path for shell, popup, slash command, and LLM tool. Async execFile, never
+  // spawnSync: `new` can run a minutes-long package install, and a sync wait
+  // would freeze this pi process's event loop (including its cc-reporter
+  // heartbeat, which would make this agent read as dead in the status line).
+  function runWorktreeCommand(subArgs: string[], cwd: string, ctx: any): void {
+    const cli = findCcWorktree();
+    if (!cli) {
+      ctx.ui.notify("Could not locate bin/cc-worktree — set PI_CC_DIR to the pi-command-center checkout", "error");
+      return;
+    }
+    ctx.ui.notify(`cc-worktree ${subArgs.join(" ")} — running…`, "info");
+    execFile(
+      process.execPath,
+      [cli, ...subArgs],
+      { cwd, timeout: 300_000, maxBuffer: 4 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        const out = ((stdout || "") + (stderr || "")).trim();
+        if (err) {
+          ctx.ui.notify(`cc-worktree ${subArgs[0]} failed:\n${out || err.message}`, "error");
+        } else {
+          ctx.ui.notify(out || `cc-worktree ${subArgs[0]}: done`, "info");
+        }
+      },
+    );
+  }
+
+  pi.registerCommand("cc-new", {
+    description: "Create a feature branch + worktree + agent (cc-worktree new). Usage: /cc-new <feature> [--no-install]",
+    handler: async (args, ctx) => {
+      const parts = args.trim().split(/\s+/).filter(Boolean);
+      const feature = parts.find((p) => !p.startsWith("-"));
+      if (!feature) {
+        ctx.ui.notify("Usage: /cc-new <feature> [--no-install]", "error");
+        return;
+      }
+      const cliArgs = ["new", feature];
+      if (parts.includes("--no-install")) cliArgs.push("--no-install");
+      runWorktreeCommand(cliArgs, ctx.cwd, ctx);
+    },
+  });
+
+  pi.registerCommand("cc-done", {
+    description: "Tear down a merged feature's worktree + branch + agent (cc-worktree done). Usage: /cc-done <feature> [--force]",
+    handler: async (args, ctx) => {
+      const parts = args.trim().split(/\s+/).filter(Boolean);
+      const feature = parts.find((p) => !p.startsWith("-"));
+      if (!feature) {
+        ctx.ui.notify("Usage: /cc-done <feature> [--force]", "error");
+        return;
+      }
+      const cliArgs = ["done", feature];
+      if (parts.includes("--force")) cliArgs.push("--force");
+      runWorktreeCommand(cliArgs, ctx.cwd, ctx);
     },
   });
 

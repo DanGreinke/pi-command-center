@@ -1,18 +1,19 @@
 "use strict";
 /**
- * Shared helpers for bin/cc-status and bin/cc-picker.
+ * Shared helpers for bin/cc-status and bin/cc-center.
  *
  * Deliberately dependency-free (no @earendil-works/pi-tui, no npm install
  * needed) — these run as standalone CommonJS scripts invoked directly by
- * tmux (via `#()` for status-right, `run-shell` for the picker keybind),
- * completely outside of any pi session. See design doc open question #2.
+ * tmux (via `#()` for status-right, `display-popup -E` for the prefix-a
+ * popup), completely outside of any pi session.
  *
- * Not executable itself — required by cc-status / cc-picker via a relative
+ * Not executable itself — required by cc-status / cc-center via a relative
  * path, which Node resolves against this file's own location regardless of
  * tmux's current working directory.
  */
 
 const { readdirSync, readFileSync, existsSync, statSync } = require("fs");
+const { execFile } = require("child_process");
 const { homedir } = require("os");
 const { join } = require("path");
 
@@ -130,8 +131,208 @@ const COLOR = {
 // tmux status-line style directive. Safe to embed in `#()` output — tmux
 // expands the whole composed status-right string, so #[...] sequences in
 // our stdout are interpreted rather than printed literally.
+//
+// "blocked" renders as a solid chip (orange background, black text) rather
+// than orange foreground — a blocked agent is the one state that needs the
+// user's eyes, so it gets the loudest treatment the status line can offer.
 function styled(category, text) {
+  if (category === "blocked") return `#[bg=${COLOR.blocked},fg=black] ${text} #[default]`;
   return `#[fg=${COLOR[category]}]${text}#[fg=default]`;
+}
+
+// ---------------------------------------------------------------------------
+// ANSI helpers (for bin/cc-center, which renders to a real terminal rather
+// than through tmux's #[] status-line syntax or pi-tui's theme).
+// ---------------------------------------------------------------------------
+
+const ANSI_RE = /\x1b\[[0-9;]*m/g;
+
+function stripAnsi(s) {
+  return s.replace(ANSI_RE, "");
+}
+
+// Visible width ignoring ANSI SGR sequences. The glyphs we use (◆▲✕●○⟳│┌┐└┘─)
+// are all single-cell, so plain code-point counting is accurate here.
+function visWidth(s) {
+  return [...stripAnsi(s)].length;
+}
+
+const ansi = {
+  reset: (s) => `\x1b[0m${s}\x1b[0m`,
+  bold: (s) => `\x1b[1m${s}\x1b[22m`,
+  dim: (s) => `\x1b[2m${s}\x1b[22m`,
+  fg256: (n) => (s) => `\x1b[38;5;${n}m${s}\x1b[39m`,
+  rgb: (r, g, b) => (s) => `\x1b[38;2;${r};${g};${b}m${s}\x1b[39m`,
+  chip256: (n) => (s) => `\x1b[48;5;${n}m\x1b[30m${s}\x1b[39m\x1b[49m`,
+};
+
+// 256-color equivalents of COLOR (which stores tmux "colourN" names).
+const ANSI_COLOR = {};
+for (const [category, colour] of Object.entries(COLOR)) {
+  ANSI_COLOR[category] = ansi.fg256(parseInt(colour.replace("colour", ""), 10));
+}
+
+// ---------------------------------------------------------------------------
+// Text helpers (ported from command-center.ts)
+// ---------------------------------------------------------------------------
+
+function relativeTime(isoStr) {
+  if (!isoStr) return "unknown";
+  const diffMs = Date.now() - new Date(isoStr).getTime();
+  if (diffMs < 0) return "just now";
+  const secs = Math.floor(diffMs / 1000);
+  if (secs < 60) return `${secs}s ago`;
+  const mins = Math.floor(secs / 60);
+  if (mins < 60) return `${mins}m ago`;
+  return `${Math.floor(mins / 60)}h ago`;
+}
+
+function truncate(text, maxWidth) {
+  if (maxWidth <= 0) return "";
+  if ([...text].length <= maxWidth) return text;
+  return [...text].slice(0, Math.max(0, maxWidth - 1)).join("") + "…";
+}
+
+function stripMarkdown(text) {
+  return text
+    .replace(/#{1,6}\s+/g, "")
+    .replace(/\*{1,2}([^*]+)\*{1,2}/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/\n+/g, " ")
+    .trim();
+}
+
+// ---------------------------------------------------------------------------
+// Batched git/PR enrichment (ported from command-center.ts Phase 4).
+// Two `git for-each-ref` per repo give every branch's sha/upstream/ahead/
+// subject at once; one cached `gh pr list` per repo supplies PR state.
+// ---------------------------------------------------------------------------
+
+const HEADS_FMT = "%(refname:short)\t%(objectname:short=7)\t%(upstream:short)\t%(upstream:track)\t%(subject)";
+const REMOTES_FMT = "%(refname:short)\t%(objectname:short=7)\t%(subject)";
+
+function execFileP(cmd, args, opts) {
+  return new Promise((resolve) => {
+    execFile(cmd, args, opts, (err, stdout) => resolve(err ? null : stdout));
+  });
+}
+
+// `--no-optional-locks` so polling never contends with an agent's own git ops.
+async function gitLines(args, cwd) {
+  const out = await execFileP("git", ["--no-optional-locks", "-C", cwd, ...args], {
+    timeout: 4000,
+    maxBuffer: 4 * 1024 * 1024,
+  });
+  return out ? out.split("\n").filter(Boolean) : [];
+}
+
+// Parses `%(upstream:track)` for a branch that HAS an upstream. "[gone]" (the
+// upstream was deleted) → null; empty (even with upstream) → 0, NOT null.
+function parseAhead(track) {
+  if (track.includes("gone")) return null;
+  const m = track.match(/ahead (\d+)/);
+  return m ? parseInt(m[1], 10) : 0;
+}
+
+async function loadRepoRefs(root) {
+  const heads = new Map();
+  const remotes = new Map();
+  const [headsOut, remotesOut] = await Promise.all([
+    gitLines(["for-each-ref", "refs/heads/", `--format=${HEADS_FMT}`], root),
+    gitLines(["for-each-ref", "refs/remotes/", `--format=${REMOTES_FMT}`], root),
+  ]);
+  for (const line of headsOut) {
+    const [name, sha, upstream, track, subject] = line.split("\t");
+    if (!name) continue;
+    heads.set(name, { sha: sha ?? "", upstream: upstream || "", ahead: upstream ? parseAhead(track ?? "") : null, subject: subject ?? "" });
+  }
+  for (const line of remotesOut) {
+    const [name, sha, subject] = line.split("\t");
+    if (!name) continue;
+    remotes.set(name, { sha: sha ?? "", subject: subject ?? "" });
+  }
+  return { heads, remotes };
+}
+
+// Per-repo PR cache: gh is the slowest tier and must never block a paint.
+// Reused while the repo's branch set is unchanged and fresh; a failure keeps
+// stale data rather than blanking the PR column.
+const PR_TTL_MS = 120000;
+const prCache = new Map();
+
+async function fetchPRsForRepo(root, branches, force) {
+  const branchKey = [...new Set(branches)].sort().join(",");
+  const cached = prCache.get(root);
+  if (!force && cached && cached.branchKey === branchKey && Date.now() - cached.fetchedAt < PR_TTL_MS) {
+    return cached.prs;
+  }
+  const prs = new Map();
+  const stdout = await execFileP(
+    "gh",
+    ["pr", "list", "--state", "open", "--json", "number,title,url,headRefName", "--limit", "50"],
+    { cwd: root, timeout: 8000 },
+  );
+  if (stdout === null) {
+    return cached ? cached.prs : prs; // gh missing/failed — keep last-known
+  }
+  try {
+    for (const pr of JSON.parse(stdout)) prs.set(pr.headRefName, pr);
+    prCache.set(root, { branchKey, prs, fetchedAt: Date.now() });
+  } catch {}
+  return prs;
+}
+
+// Enriches agent objects (needs .repoRoot and .branch) in place with:
+// localSha, commitsAhead, remoteSha, lastRemoteCommit, pr.
+async function enrichAgents(agents, force) {
+  const byRepo = new Map();
+  for (const a of agents) {
+    if (!a.repoRoot) continue;
+    const list = byRepo.get(a.repoRoot);
+    if (list) list.push(a);
+    else byRepo.set(a.repoRoot, [a]);
+  }
+  await Promise.all(
+    [...byRepo.entries()].map(async ([root, repoAgents]) => {
+      const [refs, prs] = await Promise.all([
+        loadRepoRefs(root),
+        fetchPRsForRepo(root, repoAgents.map((a) => a.branch).filter(Boolean), force),
+      ]);
+      for (const a of repoAgents) {
+        const head = a.branch ? refs.heads.get(a.branch) : undefined;
+        if (head) {
+          a.localSha = head.sha;
+          if (head.upstream) {
+            a.commitsAhead = head.ahead;
+            const rem = refs.remotes.get(head.upstream);
+            if (rem) {
+              a.remoteSha = rem.sha;
+              a.lastRemoteCommit = rem.subject;
+            }
+          }
+        }
+        if (a.branch && prs.has(a.branch)) a.pr = prs.get(a.branch);
+      }
+    }),
+  );
+}
+
+// Parses `git worktree list --porcelain` into [{path, branch}], skipping the
+// main working tree and detached/bare entries (same as bin/cc-worktree).
+function parseWorktrees(porcelainOut) {
+  const trees = [];
+  let cur = null;
+  for (const line of porcelainOut.split("\n")) {
+    if (line.startsWith("worktree ")) {
+      if (cur) trees.push(cur);
+      cur = { path: line.slice("worktree ".length).trim(), branch: null };
+    } else if (line.startsWith("branch ") && cur) {
+      cur.branch = line.slice("branch ".length).trim().replace(/^refs\/heads\//, "");
+    }
+  }
+  if (cur) trees.push(cur);
+  return trees.slice(1).filter((t) => t.branch);
 }
 
 module.exports = {
@@ -145,4 +346,18 @@ module.exports = {
   GLYPH,
   COLOR,
   styled,
+  // ANSI / text helpers
+  ansi,
+  ANSI_COLOR,
+  stripAnsi,
+  visWidth,
+  relativeTime,
+  truncate,
+  stripMarkdown,
+  // enrichment
+  enrichAgents,
+  loadRepoRefs,
+  fetchPRsForRepo,
+  parseWorktrees,
+  gitLines,
 };

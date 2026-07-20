@@ -1,0 +1,636 @@
+#!/usr/bin/env node
+"use strict";
+/**
+ * cc-center — the command center popup TUI.
+ *
+ * The single interactive surface for the command center (replaces both the
+ * old display-menu picker and the /cc pi overlay). Bound to `prefix + a` via
+ * `tmux display-popup -E` (see install.sh); /cc inside pi opens the same
+ * popup. Because it runs in a tmux popup — outside any pi process — it works
+ * at any time, including while every agent is mid-turn.
+ *
+ * Dependency-free by design, like the other bin/ scripts: raw-mode stdin +
+ * ANSI escapes, no pi-tui, no npm install.
+ *
+ *   cc-center                  full-screen TUI (cards, jump, create, teardown)
+ *   cc-center repos add [dir]  add a repo to the create-agent pick list
+ *   cc-center repos rm  [dir]  remove one
+ *   cc-center repos list       print the list
+ *
+ * Keys: ↑↓ navigate · enter jump · n new agent · x teardown · r refresh · q quit
+ */
+
+const { spawn, spawnSync, execSync } = require("child_process");
+const { existsSync, mkdirSync, readFileSync, writeFileSync } = require("fs");
+const { homedir } = require("os");
+const { basename, join, resolve } = require("path");
+const {
+  readStates,
+  displayName,
+  classify,
+  CATEGORY_ORDER,
+  GLYPH,
+  ANSI_COLOR,
+  ansi,
+  visWidth,
+  relativeTime,
+  truncate,
+  stripMarkdown,
+  enrichAgents,
+  gitLines,
+  parseWorktrees,
+} = require("./_cc-lib");
+
+const CC_REPOS_FILE = join(homedir(), ".pi/agent/cc-repos.json");
+const CC_WORKTREE = join(__dirname, "cc-worktree");
+const WT_DIR = process.env.CC_WT_DIR || join(homedir(), "wt");
+const REFRESH_INTERVAL_MS = 5000;
+
+// ---------------------------------------------------------------------------
+// repos config
+// ---------------------------------------------------------------------------
+
+function readRepos() {
+  try {
+    const j = JSON.parse(readFileSync(CC_REPOS_FILE, "utf8"));
+    return Array.isArray(j.repos) ? j.repos : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeRepos(repos) {
+  mkdirSync(join(homedir(), ".pi/agent"), { recursive: true });
+  writeFileSync(CC_REPOS_FILE, JSON.stringify({ repos }, null, 2));
+}
+
+function cmdRepos(args) {
+  const [sub, pathArg] = args;
+  const repos = readRepos();
+  switch (sub) {
+    case "add": {
+      const p = resolve(pathArg || process.cwd());
+      if (!existsSync(join(p, ".git"))) {
+        process.stderr.write(`cc-center: ${p} is not a git repository root\n`);
+        process.exit(1);
+      }
+      if (repos.includes(p)) {
+        process.stdout.write(`Already listed: ${p}\n`);
+        return;
+      }
+      repos.push(p);
+      writeRepos(repos);
+      process.stdout.write(`Added ${p} (${repos.length} repo${repos.length !== 1 ? "s" : ""} configured)\n`);
+      return;
+    }
+    case "rm": {
+      const p = resolve(pathArg || process.cwd());
+      const next = repos.filter((r) => r !== p);
+      if (next.length === repos.length) {
+        process.stderr.write(`cc-center: ${p} is not in the list\n`);
+        process.exit(1);
+      }
+      writeRepos(next);
+      process.stdout.write(`Removed ${p}\n`);
+      return;
+    }
+    case "list":
+    case undefined:
+      if (repos.length === 0) {
+        process.stdout.write("No repos configured. Add one with: cc-center repos add [path]\n");
+      } else {
+        for (const r of repos) process.stdout.write(r + "\n");
+      }
+      return;
+    default:
+      process.stderr.write(`cc-center: unknown repos subcommand "${sub}" — try add | rm | list\n`);
+      process.exit(1);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// TUI plumbing
+// ---------------------------------------------------------------------------
+
+const out = process.stdout;
+
+function enterScreen() {
+  out.write("\x1b[?1049h\x1b[?25l"); // alt screen, hide cursor
+}
+
+function exitScreen() {
+  out.write("\x1b[?25h\x1b[?1049l"); // show cursor, main screen
+}
+
+function paint(lines) {
+  const rows = out.rows ?? 40;
+  const cols = out.columns ?? 80;
+  const clipped = lines.slice(0, rows).map((l) => {
+    const w = visWidth(l);
+    return w > cols ? truncate(l, cols) : l;
+  });
+  out.write("\x1b[H\x1b[2J" + clipped.join("\r\n"));
+}
+
+// Decodes one stdin chunk into a key name (enough for our bindings).
+function keyOf(data) {
+  const s = data.toString("utf8");
+  if (s === "\x1b[A" || s === "\x1bOA") return "up";
+  if (s === "\x1b[B" || s === "\x1bOB") return "down";
+  if (s === "\r" || s === "\n") return "enter";
+  if (s === "\x1b") return "esc";
+  if (s === "\x7f" || s === "\b") return "backspace";
+  if (s === "\x03") return "ctrl-c";
+  return s; // printable char(s)
+}
+
+// ---------------------------------------------------------------------------
+// data
+// ---------------------------------------------------------------------------
+
+// Agents come from live state files only — no orphan-pane heuristic (it
+// produced duplicate cards; a pane without a reporter isn't an agent).
+// Bucket order matches the status line: orchestrator, blocked, error,
+// working, idle.
+function loadAgents(prev) {
+  const buckets = classify(readStates());
+  const agents = [];
+  for (const category of CATEGORY_ORDER) {
+    for (const s of buckets[category]) agents.push({ ...s, category, pr: null, commitsAhead: null, remoteSha: "", localSha: "", lastRemoteCommit: "" });
+  }
+  // Carry forward previous enrichment so cards don't flash empty between paints.
+  if (prev) {
+    const byWs = new Map(prev.map((a) => [a.workspace, a]));
+    for (const a of agents) {
+      const p = byWs.get(a.workspace);
+      if (!p) continue;
+      a.pr = p.pr;
+      a.commitsAhead = p.commitsAhead;
+      a.remoteSha = p.remoteSha;
+      a.localSha = p.localSha;
+      a.lastRemoteCommit = p.lastRemoteCommit;
+    }
+  }
+  return agents;
+}
+
+// Feature worktrees across all known repos (configured + live agents' roots),
+// for the teardown picker. Each row: { feature, branch, repo, path }.
+async function loadFeatureTrees(agents) {
+  const roots = new Set(readRepos());
+  for (const a of agents) if (a.repoRoot) roots.add(a.repoRoot);
+  const rows = [];
+  await Promise.all(
+    [...roots].map(async (root) => {
+      const lines = await gitLines(["worktree", "list", "--porcelain"], root);
+      for (const t of parseWorktrees(lines.join("\n"))) {
+        if (!t.path.startsWith(WT_DIR + "/")) continue; // only trees cc-worktree made
+        rows.push({ feature: basename(t.path), branch: t.branch, repo: root, path: t.path });
+      }
+    }),
+  );
+  // A worktree shared by two configured roots (same repo listed twice) dedupes by path.
+  const seen = new Set();
+  return rows.filter((r) => (seen.has(r.path) ? false : (seen.add(r.path), true))).sort((a, b) => a.feature.localeCompare(b.feature));
+}
+
+// ---------------------------------------------------------------------------
+// card rendering (ported from command-center.ts, pi-tui theme → plain ANSI)
+// ---------------------------------------------------------------------------
+
+const LABEL_W = 11;
+const accent = ansi.fg256(45);
+const muted = ansi.fg256(246);
+const dim = ansi.fg256(238);
+const success = ansi.fg256(71);
+const warning = ansi.fg256(214);
+
+function statusDisplay(agent) {
+  if (agent.category === "orchestrator") return ANSI_COLOR.orchestrator("◆ orchestrator ");
+  switch (agent.status) {
+    case "blocked":
+      return ansi.chip256(214)(" ▲ blocked ") + " ";
+    case "working":
+      return ANSI_COLOR.working("● working ");
+    case "done":
+      return success("✓ done ");
+    case "error":
+      return ANSI_COLOR.error("✕ error ");
+    default:
+      return ANSI_COLOR.idle("○ idle ");
+  }
+}
+
+// Green → yellow → red as unpushed commits pile up (same ramp as the old overlay).
+const AHEAD_RAMP = [ansi.rgb(82, 196, 82), ansi.rgb(140, 200, 40), ansi.rgb(180, 188, 10), ansi.rgb(218, 172, 0), ansi.rgb(228, 110, 0)];
+const AHEAD_RED = ansi.rgb(210, 50, 50);
+
+function getCardRows(agent) {
+  const rows = [];
+  rows.push({ label: "Worktree", value: basename(agent.workspace) });
+  if (agent.lastRemoteCommit) rows.push({ label: "Last push", value: agent.lastRemoteCommit });
+  if (agent.commitsAhead !== null && agent.commitsAhead !== undefined) {
+    const n = agent.commitsAhead;
+    const count = n === 0 ? "up to date" : `${n} commit${n !== 1 ? "s" : ""} ahead`;
+    const shas = agent.remoteSha && agent.localSha ? ` - ${agent.remoteSha} > ${agent.localSha}` : "";
+    rows.push({ label: "Local", value: count + shas, styleFn: n < AHEAD_RAMP.length ? AHEAD_RAMP[n] : AHEAD_RED });
+  }
+  if (agent.pr) rows.push({ label: "PR", value: `#${agent.pr.number}  ${agent.pr.title}` });
+  if (agent.lastActivity) rows.push({ label: "Last active", value: relativeTime(agent.lastActivity) });
+  if (agent.lastSummary) rows.push({ label: "Summary", value: stripMarkdown(agent.lastSummary) });
+  return rows;
+}
+
+function cardHeight(agent) {
+  return 2 + getCardRows(agent).length;
+}
+
+function renderCard(agent, width, isSelected) {
+  const lines = [];
+  const innerWidth = width - 2;
+  const rows = getCardRows(agent);
+  const border = isSelected ? accent : dim;
+
+  const name = agent.repoName
+    ? agent.branch ? `${agent.repoName} (${agent.branch})` : agent.repoName
+    : agent.branch || "(no branch)";
+  const headerText = isSelected ? ansi.bold(name) : name;
+  const headerInner = " " + statusDisplay(agent) + headerText + " ";
+  const dashCount = Math.max(0, innerWidth - visWidth(headerInner));
+  lines.push(border("┌") + headerInner + border("─".repeat(dashCount)) + border("┐"));
+
+  for (const { label, value, styleFn } of rows) {
+    const labelStyled = muted(label.padEnd(LABEL_W));
+    const valAvail = Math.max(8, innerWidth - LABEL_W - 3);
+    const truncated = truncate(value, valAvail);
+    const valueStyled = styleFn ? styleFn(truncated) : truncated;
+    const content = "  " + labelStyled + " " + valueStyled;
+    const padding = Math.max(0, innerWidth - visWidth(content));
+    lines.push(border("│") + content + " ".repeat(padding) + border("│"));
+  }
+
+  lines.push(border("└") + border("─".repeat(innerWidth)) + border("┘"));
+  return lines;
+}
+
+// ---------------------------------------------------------------------------
+// jump
+// ---------------------------------------------------------------------------
+
+// switch-client's -t accepts a pane target and changes session+window+pane in
+// one shot. Inside a display-popup the popup's tty belongs to the client, so
+// plain switch-client resolves it; the -c fallback covers tmux versions where
+// it doesn't.
+function jumpTo(agent) {
+  const target = agent.tmuxPane || agent.tmuxWindow;
+  if (!target) return "agent has no tmux pane recorded";
+  let r = spawnSync("tmux", ["switch-client", "-t", target], { timeout: 2000, encoding: "utf8" });
+  if (r.status !== 0) {
+    try {
+      const clientTty = execSync("tmux display-message -p '#{client_tty}'", { encoding: "utf8", timeout: 2000 }).trim();
+      if (clientTty) r = spawnSync("tmux", ["switch-client", "-c", clientTty, "-t", target], { timeout: 2000, encoding: "utf8" });
+    } catch {}
+  }
+  return r.status === 0 ? null : (r.stderr || "").trim() || "switch-client failed";
+}
+
+// ---------------------------------------------------------------------------
+// main TUI
+// ---------------------------------------------------------------------------
+
+function runTui() {
+  // mode: list | repoPick | featureInput | running | teardownPick
+  const st = {
+    mode: "list",
+    agents: loadAgents(null),
+    selected: 0,
+    scroll: 0,
+    flash: "", // one-line transient message in the footer
+    repos: [],
+    repoSel: 0,
+    feature: "",
+    chosenRepo: "",
+    runTitle: "",
+    runLines: [],
+    runDone: false,
+    runOk: false,
+    runProc: null,
+    trees: [],
+    treeSel: 0,
+  };
+  let refreshTimer = null;
+  let enrichToken = 0;
+
+  function refresh(force) {
+    if (st.mode !== "list") return;
+    st.agents = loadAgents(st.agents);
+    st.selected = Math.min(st.selected, Math.max(0, st.agents.length - 1));
+    render();
+    const token = ++enrichToken;
+    const target = st.agents;
+    enrichAgents(target, force).then(() => {
+      if (token === enrichToken && target === st.agents) render();
+    });
+  }
+
+  function quit(code) {
+    if (refreshTimer) clearInterval(refreshTimer);
+    if (st.runProc) st.runProc.kill();
+    exitScreen();
+    process.exit(code ?? 0);
+  }
+
+  // --- renderers per mode ---
+
+  function render() {
+    const cols = out.columns ?? 80;
+    const rows = out.rows ?? 40;
+    const lines = [];
+    const width = Math.min(cols, 100);
+
+    switch (st.mode) {
+      case "list": {
+        lines.push(ansi.bold(accent(" Command Center")) + (st.agents.length ? muted(`  ${st.selected + 1}/${st.agents.length}`) : ""));
+        lines.push(muted("─".repeat(width)));
+        if (st.agents.length === 0) {
+          lines.push("");
+          lines.push("  " + muted("No agents running. Press n to create one, q to close."));
+        } else {
+          lines.push("");
+          // simple scroll: keep selected card fully visible
+          const viewport = rows - 5;
+          let heights = st.agents.map(cardHeight);
+          while (true) {
+            let used = 0;
+            let lastVisible = st.scroll - 1;
+            for (let i = st.scroll; i < st.agents.length; i++) {
+              if (used + heights[i] + 1 > viewport && i > st.scroll) break;
+              used += heights[i] + 1;
+              lastVisible = i;
+            }
+            if (st.selected < st.scroll) st.scroll = st.selected;
+            else if (st.selected > lastVisible) st.scroll++;
+            else break;
+          }
+          let used = 0;
+          for (let i = st.scroll; i < st.agents.length; i++) {
+            if (used + heights[i] + 1 > viewport && i > st.scroll) {
+              lines.push("  " + muted(`${st.agents.length - i} more ↓`));
+              break;
+            }
+            for (const l of renderCard(st.agents[i], width - 2, i === st.selected)) lines.push(" " + l);
+            lines.push("");
+            used += heights[i] + 1;
+          }
+        }
+        lines.push(muted("─".repeat(width)));
+        lines.push(st.flash ? warning(" " + st.flash) : dim(" [↑↓] navigate  [enter] jump  [n] new agent  [x] teardown  [r] refresh  [q] quit"));
+        break;
+      }
+
+      case "repoPick": {
+        lines.push(ansi.bold(accent(" New agent — pick a repo")));
+        lines.push(muted("─".repeat(width)));
+        lines.push("");
+        if (st.repos.length === 0) {
+          lines.push("  " + warning("No repos configured."));
+          lines.push("");
+          lines.push("  " + muted("Add one from a shell:  cc-center repos add /path/to/repo"));
+          lines.push("");
+          lines.push(dim(" [esc] back"));
+        } else {
+          for (let i = 0; i < st.repos.length; i++) {
+            const sel = i === st.repoSel;
+            const label = `${basename(st.repos[i])}  ${dim(st.repos[i])}`;
+            lines.push((sel ? accent(" ❯ ") : "   ") + (sel ? ansi.bold(label) : label));
+          }
+          lines.push("");
+          lines.push(dim(" [↑↓] pick  [enter] next  [esc] back"));
+        }
+        break;
+      }
+
+      case "featureInput": {
+        lines.push(ansi.bold(accent(" New agent — feature name")));
+        lines.push(muted("─".repeat(width)));
+        lines.push("");
+        lines.push("  " + muted("Repo:    ") + st.chosenRepo);
+        lines.push("  " + muted("Branch:  ") + `feat/${st.feature || "…"}`);
+        lines.push("  " + muted("Worktree:") + " " + join(WT_DIR, st.feature || "…"));
+        lines.push("");
+        lines.push("  " + muted("Feature: ") + st.feature + accent("▏"));
+        lines.push("");
+        lines.push(st.flash ? warning(" " + st.flash) : dim(" letters, digits, . _ -   [enter] create  [esc] back"));
+        break;
+      }
+
+      case "running": {
+        lines.push(ansi.bold(accent(` ${st.runTitle}`)) + (st.runDone ? (st.runOk ? success("  ✓ done") : ansi.chip256(196)(" failed ")) : muted("  …")));
+        lines.push(muted("─".repeat(width)));
+        const avail = rows - 4;
+        for (const l of st.runLines.slice(-avail)) lines.push(" " + truncate(l, width - 2));
+        lines.push(muted("─".repeat(width)));
+        lines.push(dim(st.runDone ? " [enter] back to list  [q] quit" : " running…  [q] quit"));
+        break;
+      }
+
+      case "teardownPick": {
+        lines.push(ansi.bold(accent(" Teardown — pick a feature worktree")));
+        lines.push(muted("─".repeat(width)));
+        lines.push("");
+        if (st.trees.length === 0) {
+          lines.push("  " + muted("No feature worktrees found under " + WT_DIR));
+          lines.push("");
+          lines.push(dim(" [esc] back"));
+        } else {
+          for (let i = 0; i < st.trees.length; i++) {
+            const t = st.trees[i];
+            const sel = i === st.treeSel;
+            const label = `${t.feature}  ${muted(`[${t.branch}]`)}  ${dim(basename(t.repo))}`;
+            lines.push((sel ? accent(" ❯ ") : "   ") + (sel ? ansi.bold(label) : label));
+          }
+          lines.push("");
+          lines.push(dim(" cc-worktree done refuses unless the PR is merged and the tree is clean"));
+          lines.push(dim(" [↑↓] pick  [enter] tear down  [esc] back"));
+        }
+        break;
+      }
+    }
+    paint(lines);
+  }
+
+  // --- run a cc-worktree subcommand, streaming output into the TUI ---
+
+  function runWorktree(args, cwd, title, onSuccess) {
+    st.mode = "running";
+    st.runTitle = title;
+    st.runLines = [];
+    st.runDone = false;
+    st.runOk = false;
+    render();
+    const proc = spawn(process.execPath, [CC_WORKTREE, ...args], { cwd, env: process.env });
+    st.runProc = proc;
+    let buf = "";
+    const onData = (d) => {
+      buf += d.toString("utf8");
+      const parts = buf.split("\n");
+      buf = parts.pop();
+      for (const p of parts) st.runLines.push(p);
+      render();
+    };
+    proc.stdout.on("data", onData);
+    proc.stderr.on("data", onData);
+    proc.on("close", (code) => {
+      if (buf) st.runLines.push(buf);
+      st.runProc = null;
+      st.runDone = true;
+      st.runOk = code === 0;
+      if (code === 0 && onSuccess) onSuccess();
+      render();
+    });
+  }
+
+  // --- input ---
+
+  function handleKey(key) {
+    if (key === "ctrl-c") quit(130);
+    st.flash = "";
+
+    switch (st.mode) {
+      case "list": {
+        if (key === "q" || key === "esc") quit(0);
+        else if (key === "up" && st.selected > 0) st.selected--;
+        else if (key === "down" && st.selected < st.agents.length - 1) st.selected++;
+        else if (key === "r") return refresh(true);
+        else if (key === "enter") {
+          const agent = st.agents[st.selected];
+          if (!agent) return;
+          const err = jumpTo(agent);
+          if (err) {
+            st.flash = `jump failed: ${err}`;
+            return render();
+          }
+          return quit(0);
+        } else if (key === "n") {
+          st.repos = readRepos();
+          st.repoSel = 0;
+          st.mode = "repoPick";
+        } else if (key === "x") {
+          loadFeatureTrees(st.agents).then((trees) => {
+            st.trees = trees;
+            st.treeSel = 0;
+            st.mode = "teardownPick";
+            render();
+          });
+          return;
+        }
+        return render();
+      }
+
+      case "repoPick": {
+        if (key === "esc" || key === "q") st.mode = "list";
+        else if (key === "up" && st.repoSel > 0) st.repoSel--;
+        else if (key === "down" && st.repoSel < st.repos.length - 1) st.repoSel++;
+        else if (key === "enter" && st.repos.length > 0) {
+          st.chosenRepo = st.repos[st.repoSel];
+          st.feature = "";
+          st.mode = "featureInput";
+        }
+        return render();
+      }
+
+      case "featureInput": {
+        if (key === "esc") st.mode = "repoPick";
+        else if (key === "backspace") st.feature = st.feature.slice(0, -1);
+        else if (key === "enter") {
+          if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(st.feature)) {
+            st.flash = "invalid feature name — use letters, digits, . _ -";
+          } else {
+            const feature = st.feature;
+            runWorktree(["new", feature], st.chosenRepo, `cc-worktree new ${feature}`, () => {
+              st.runLines.push("");
+              st.runLines.push("Agent window opened — press enter, then jump to it from the list.");
+            });
+            return;
+          }
+        } else if (/^[A-Za-z0-9._-]+$/.test(key)) {
+          // Stdin can deliver several chars in one chunk (fast typing, paste,
+          // tmux send-keys) — accept the whole run, not just single keystrokes.
+          st.feature += key;
+        }
+        return render();
+      }
+
+      case "running": {
+        if (!st.runDone) {
+          if (key === "q") quit(0);
+          return;
+        }
+        if (key === "enter" || key === "esc") {
+          st.mode = "list";
+          return refresh(true);
+        }
+        if (key === "q") quit(0);
+        return;
+      }
+
+      case "teardownPick": {
+        if (key === "esc" || key === "q") st.mode = "list";
+        else if (key === "up" && st.treeSel > 0) st.treeSel--;
+        else if (key === "down" && st.treeSel < st.trees.length - 1) st.treeSel++;
+        else if (key === "enter" && st.trees.length > 0) {
+          const t = st.trees[st.treeSel];
+          runWorktree(["done", t.feature], t.repo, `cc-worktree done ${t.feature}`);
+          return;
+        }
+        return render();
+      }
+    }
+  }
+
+  // --- boot ---
+
+  if (!process.stdin.isTTY) {
+    process.stderr.write("cc-center: needs a terminal (run inside tmux, or via prefix+a)\n");
+    process.exit(1);
+  }
+  enterScreen();
+  process.stdin.setRawMode(true);
+  process.stdin.resume();
+  process.stdin.on("data", (d) => handleKey(keyOf(d)));
+  out.on("resize", render);
+  process.on("SIGTERM", () => quit(143));
+  process.on("exit", () => exitScreen());
+
+  render();
+  refresh(false);
+  refreshTimer = setInterval(() => refresh(false), REFRESH_INTERVAL_MS);
+}
+
+// ---------------------------------------------------------------------------
+
+function main() {
+  const [cmd, ...rest] = process.argv.slice(2);
+  if (cmd === "repos") return cmdRepos(rest);
+  if (cmd === "-h" || cmd === "--help") {
+    process.stdout.write(
+      [
+        "cc-center — command center popup TUI",
+        "",
+        "  cc-center                  interactive TUI (↑↓ enter n x r q)",
+        "  cc-center repos add [dir]  add a repo to the create-agent list",
+        "  cc-center repos rm  [dir]  remove a repo",
+        "  cc-center repos list       show configured repos",
+        "",
+      ].join("\n"),
+    );
+    return;
+  }
+  if (cmd) {
+    process.stderr.write(`cc-center: unknown command "${cmd}" — try repos | --help\n`);
+    process.exit(1);
+  }
+  runTui();
+}
+
+main();

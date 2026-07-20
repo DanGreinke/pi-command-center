@@ -5,14 +5,10 @@
  * to ~/.pi/agent/cc-state/ so the command center can display agent status.
  *
  * Install alongside command-center.ts in ~/.pi/agent/extensions/
- *
- * Commands:
- *   /cc-ticket PROJ-123  — Associate a Jira ticket with this workspace
- *   /cc-ticket           — Clear the Jira ticket association
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { execSync } from "child_process";
+import { execFile, execSync } from "child_process";
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "fs";
 import { homedir } from "os";
 import { basename, join } from "path";
@@ -27,7 +23,6 @@ function getTmuxWindowId(): string | undefined {
 }
 
 const CC_STATE_DIR = join(homedir(), ".pi/agent/cc-state");
-const CC_CONFIG_DIR = join(homedir(), ".pi/agent/cc-config");
 const CC_INBOX_DIR = join(homedir(), ".pi/agent/cc-inbox");
 
 // Phase 1 status heuristic thresholds.
@@ -73,7 +68,6 @@ interface CCState {
   lastSummary: string;
   tmuxPane: string | undefined;
   tmuxWindow: string | undefined;
-  jiraTicket: string | null;
   status: CCStatus;
   role: CCRole;
   // Count of tools currently executing (parallel tool batches are possible).
@@ -96,25 +90,6 @@ function workspaceKey(cwd: string): string {
 
 function stateFilePath(cwd: string): string {
   return join(CC_STATE_DIR, workspaceKey(cwd) + ".json");
-}
-
-function configFilePath(cwd: string): string {
-  return join(CC_CONFIG_DIR, workspaceKey(cwd) + ".json");
-}
-
-function readConfig(cwd: string): { jiraTicket: string | null } {
-  try {
-    return JSON.parse(readFileSync(configFilePath(cwd), "utf8"));
-  } catch {
-    return { jiraTicket: null };
-  }
-}
-
-function writeConfig(cwd: string, jiraTicket: string | null): void {
-  try {
-    mkdirSync(CC_CONFIG_DIR, { recursive: true });
-    writeFileSync(configFilePath(cwd), JSON.stringify({ jiraTicket }, null, 2));
-  } catch {}
 }
 
 function getBranch(cwd: string): string {
@@ -166,6 +141,22 @@ function extractTextFromMessage(msg: any): string {
   return "";
 }
 
+// Active "tap on the shoulder": when this agent transitions into blocked,
+// flash a message over the status line so the user notices without having to
+// spot the ▲ glyph change. Agents often live in a different tmux session than
+// the one the user is viewing, and `display-message` without -c only reaches
+// clients attached to the agent's own session — so deliver to every attached
+// client on the server. Fire-and-forget async; never blocks the event loop.
+function flashBlocked(name: string): void {
+  if (!process.env.TMUX) return;
+  execFile("tmux", ["list-clients", "-F", "#{client_name}"], { timeout: 2000 }, (err, stdout) => {
+    if (err) return;
+    for (const client of stdout.split("\n").filter(Boolean)) {
+      execFile("tmux", ["display-message", "-d", "4000", "-c", client, `▲ ${name} needs input`], { timeout: 2000 }, () => {});
+    }
+  });
+}
+
 function readExistingState(cwd: string): Partial<CCState> | null {
   try {
     const raw = readFileSync(stateFilePath(cwd), "utf8");
@@ -192,7 +183,13 @@ export default function ccReporterExtension(pi: ExtensionAPI) {
   function writeState() {
     if (!state) return;
     // Recompute on every write so status is never staler than the fields it's derived from.
+    const prevStatus = state.status;
     state.status = computeStatus(state.isStreaming, state.lastActivity);
+    // Edge-triggered: flash only on the transition INTO blocked, so a long
+    // block doesn't re-alert on every heartbeat tick.
+    if (state.status === "blocked" && prevStatus !== "blocked") {
+      flashBlocked(basename(state.workspace));
+    }
     lastWriteMs = Date.now();
     try {
       mkdirSync(CC_STATE_DIR, { recursive: true });
@@ -228,7 +225,6 @@ export default function ccReporterExtension(pi: ExtensionAPI) {
   pi.on("session_start", async (_event, ctx) => {
     const cwd = ctx.cwd;
     const existing = readExistingState(cwd);
-    const config = readConfig(cwd);
     state = {
       workspace: cwd,
       branch: getBranch(cwd),
@@ -241,7 +237,6 @@ export default function ccReporterExtension(pi: ExtensionAPI) {
       lastSummary: existing?.lastSummary ?? "",
       tmuxPane: process.env.TMUX_PANE,
       tmuxWindow: getTmuxWindowId(),
-      jiraTicket: config.jiraTicket,
       status: "done", // placeholder — writeState() recomputes immediately below
       // Phase 5 will use this to replace command-center.ts's myCwd !== workspace
       // filter and add orchestrator-specific tools; for now it's just enough
@@ -361,20 +356,5 @@ export default function ccReporterExtension(pi: ExtensionAPI) {
     statusPoller = null;
     deleteState();
     state = null;
-  });
-
-  pi.registerCommand("cc-ticket", {
-    description: "Set or clear the Jira ticket for this workspace in the command center",
-    handler: async (args, ctx) => {
-      if (!state) {
-        ctx.ui.notify("Command center reporter not initialized yet", "error");
-        return;
-      }
-      const ticket = args.trim() || null;
-      state.jiraTicket = ticket;
-      writeState();
-      writeConfig(state.workspace, ticket);
-      ctx.ui.notify(ticket ? `Jira ticket set: ${ticket}` : "Jira ticket cleared", "info");
-    },
   });
 }
