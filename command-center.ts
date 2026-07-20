@@ -721,9 +721,19 @@ export default function commandCenterExtension(pi: ExtensionAPI) {
                 // client isn't currently attached to.
                 const target = agent?.tmuxPane ?? agent?.tmuxWindow;
                 if (target) {
-                  const result = spawnSync("tmux", ["switch-client", "-t", target], { timeout: 2000 });
-                  if (result.status !== 0) {
-                    ctx.ui.notify("Could not focus tmux pane", "error");
+                  // switch-client resolves "current client" from the calling process's
+                  // own tty — with the default piped stdio there is none, so it always
+                  // fails with "no current client". Inherit pi's real pty (this overlay
+                  // is itself drawn to it) so tmux can identify which client to move.
+                  const result = spawnSync("tmux", ["switch-client", "-t", target], {
+                    timeout: 2000,
+                    stdio: ["inherit", "inherit", "pipe"],
+                  });
+                  if (result.error) {
+                    ctx.ui.notify(`Could not focus tmux pane: ${result.error.message}`, "error");
+                  } else if (result.status !== 0) {
+                    const stderr = result.stderr?.toString().trim();
+                    ctx.ui.notify(`Could not focus tmux pane: ${stderr || `exit ${result.status}`}`, "error");
                   }
                 }
                 return;
