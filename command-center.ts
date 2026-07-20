@@ -19,10 +19,13 @@
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Key, matchesKey, visibleWidth } from "@earendil-works/pi-tui";
-import { execSync, spawnSync } from "child_process";
+import { execFile, execSync, spawnSync } from "child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "fs";
 import { homedir } from "os";
 import { basename, join } from "path";
+import { promisify } from "util";
+
+const execFileP = promisify(execFile);
 
 const CC_STATE_DIR = join(homedir(), ".pi/agent/cc-state");
 const REFRESH_INTERVAL_MS = 5000;
@@ -160,60 +163,139 @@ function getRepoName(dir: string): string {
   }
 }
 
-function getCommitsAhead(dir: string): number | null {
+// --- Batched async data layer (design doc Phase 4) -------------------------
+//
+// The old code ran four synchronous `git` calls per agent plus a synchronous
+// `gh` per repo, all on the render thread. This replaces that with:
+//   - two `git for-each-ref` per repo (worktrees share the ref store), giving
+//     every branch's sha/upstream/ahead-behind/subject in one shot — 24
+//     subprocesses for six agents becomes 2;
+//   - one async, cached `gh pr list` per repo that never blocks a render.
+// Known trade (accepted in the doc): for-each-ref reports branch refs, not
+// HEAD, so a detached HEAD / mid-rebase reads stale.
+
+const HEADS_FMT = "%(refname:short)\t%(objectname:short=7)\t%(upstream:short)\t%(upstream:track)\t%(subject)";
+const REMOTES_FMT = "%(refname:short)\t%(objectname:short=7)\t%(subject)";
+
+interface HeadRef { sha: string; upstream: string; ahead: number | null; subject: string }
+interface RemoteRef { sha: string; subject: string }
+interface RepoRefs { heads: Map<string, HeadRef>; remotes: Map<string, RemoteRef> }
+
+// `--no-optional-locks` so polling never contends with an agent's own git ops
+// in the same worktree (design doc Phase 4.3).
+async function gitLines(args: string[], cwd: string, signal: AbortSignal): Promise<string[]> {
   try {
-    const out = execSync("git rev-list --count @{u}..HEAD", { cwd: dir, encoding: "utf8", timeout: 2000, stdio: "pipe" }).trim();
-    return parseInt(out, 10);
+    const { stdout } = await execFileP("git", ["--no-optional-locks", "-C", cwd, ...args], {
+      timeout: 4000,
+      signal,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    return stdout.split("\n").filter(Boolean);
   } catch {
-    return null;
+    return [];
   }
 }
 
-function getLastRemoteCommit(dir: string): string {
-  try {
-    return execSync("git log -1 --format=%s @{u}", { cwd: dir, encoding: "utf8", timeout: 2000, stdio: "pipe" }).trim();
-  } catch {
-    return "";
-  }
+// Parses `%(upstream:track)` — "[ahead 2, behind 1]", "[ahead 3]", "[behind 1]",
+// "[gone]", or "" — for a branch that HAS an upstream (the caller gates on that).
+// "[gone]" means the upstream was deleted → null, matching the old
+// getCommitsAhead where `@{u}..HEAD` failed. An empty track means the branch is
+// even with its upstream → 0 ahead (NOT null — that would drop the "up to date"
+// row a synced branch should show).
+function parseAhead(track: string): number | null {
+  if (track.includes("gone")) return null;
+  const m = track.match(/ahead (\d+)/);
+  return m ? parseInt(m[1], 10) : 0;
 }
 
-function getRemoteSha(dir: string): string {
-  try {
-    return execSync("git rev-parse --short=7 @{u}", { cwd: dir, encoding: "utf8", timeout: 2000, stdio: "pipe" }).trim();
-  } catch {
-    return "";
+async function loadRepoRefs(root: string, signal: AbortSignal): Promise<RepoRefs> {
+  const heads = new Map<string, HeadRef>();
+  const remotes = new Map<string, RemoteRef>();
+  const [headsOut, remotesOut] = await Promise.all([
+    gitLines(["for-each-ref", "refs/heads/", `--format=${HEADS_FMT}`], root, signal),
+    gitLines(["for-each-ref", "refs/remotes/", `--format=${REMOTES_FMT}`], root, signal),
+  ]);
+  for (const line of headsOut) {
+    const [name, sha, upstream, track, subject] = line.split("\t");
+    if (!name) continue;
+    heads.set(name, { sha: sha ?? "", upstream: upstream || "", ahead: upstream ? parseAhead(track ?? "") : null, subject: subject ?? "" });
   }
+  for (const line of remotesOut) {
+    const [name, sha, subject] = line.split("\t");
+    if (!name) continue;
+    remotes.set(name, { sha: sha ?? "", subject: subject ?? "" });
+  }
+  return { heads, remotes };
 }
 
-function getLocalSha(dir: string): string {
-  try {
-    return execSync("git rev-parse --short=7 HEAD", { cwd: dir, encoding: "utf8", timeout: 2000, stdio: "pipe" }).trim();
-  } catch {
-    return "";
-  }
-}
+// Per-repo PR cache (design doc Phase 4.4): gh is the slowest tier and must
+// never block a render. We reuse a cached result while the repo's branch set is
+// unchanged and the entry is fresh; a manual refresh forces a refetch, and a gh
+// failure keeps any stale cache rather than clobbering it with an empty map.
+const PR_TTL_MS = 120_000;
+interface PRCacheEntry { branchKey: string; prs: Map<string, PRInfo>; fetchedAt: number }
+const prCache = new Map<string, PRCacheEntry>();
 
-function fetchPRs(repoRoots: string[]): Map<string, PRInfo> {
-  const prMap = new Map<string, PRInfo>();
-  const seen = new Set<string>();
-  for (const root of repoRoots) {
-    if (seen.has(root)) continue;
-    seen.add(root);
-    const result = spawnSync(
+async function fetchPRsForRepo(root: string, branches: string[], force: boolean, signal: AbortSignal): Promise<Map<string, PRInfo>> {
+  const branchKey = [...new Set(branches)].sort().join(",");
+  const cached = prCache.get(root);
+  if (!force && cached && cached.branchKey === branchKey && Date.now() - cached.fetchedAt < PR_TTL_MS) {
+    return cached.prs;
+  }
+  const prs = new Map<string, PRInfo>();
+  try {
+    const { stdout } = await execFileP(
       "gh",
       ["pr", "list", "--state", "open", "--json", "number,title,url,headRefName", "--limit", "50"],
-      { cwd: root, encoding: "utf8", timeout: 5000 },
+      { cwd: root, timeout: 8000, signal },
     );
-    if (result.status !== 0 || !result.stdout) continue;
-    try {
-      const prs: PRInfo[] = JSON.parse(result.stdout);
-      for (const pr of prs) prMap.set(pr.headRefName, pr);
-    } catch {}
+    for (const pr of JSON.parse(stdout) as PRInfo[]) prs.set(pr.headRefName, pr);
+    prCache.set(root, { branchKey, prs, fetchedAt: Date.now() });
+  } catch {
+    if (cached) return cached.prs; // gh missing/failed — keep last-known rather than blank the PR column
   }
-  return prMap;
+  return prs;
 }
 
-function buildAgentList(): AgentInfo[] {
+// Enriches base agents in place with local git refs (batched per repo) and PR
+// state. Repos are processed in parallel; each agent is matched to its branch.
+async function enrichAgents(agents: AgentInfo[], force: boolean, signal: AbortSignal): Promise<void> {
+  const byRepo = new Map<string, AgentInfo[]>();
+  for (const a of agents) {
+    if (!a.repoRoot) continue;
+    const list = byRepo.get(a.repoRoot);
+    if (list) list.push(a);
+    else byRepo.set(a.repoRoot, [a]);
+  }
+  await Promise.all(
+    [...byRepo.entries()].map(async ([root, repoAgents]) => {
+      const [refs, prs] = await Promise.all([
+        loadRepoRefs(root, signal),
+        fetchPRsForRepo(root, repoAgents.map((a) => a.branch).filter(Boolean), force, signal),
+      ]);
+      for (const a of repoAgents) {
+        const head = a.branch ? refs.heads.get(a.branch) : undefined;
+        if (head) {
+          a.localSha = head.sha;
+          if (head.upstream) {
+            a.commitsAhead = head.ahead;
+            const rem = refs.remotes.get(head.upstream);
+            if (rem) {
+              a.remoteSha = rem.sha;
+              a.lastRemoteCommit = rem.subject;
+            }
+          }
+        }
+        if (a.branch && prs.has(a.branch)) a.pr = prs.get(a.branch)!;
+      }
+    }),
+  );
+}
+
+// Fast tier (design doc Phase 4): state files + tmux pane map only — cheap
+// enough to run on the render thread. Git/PR enrichment is layered on
+// asynchronously by enrichAgents so the overlay renders immediately.
+function buildBaseAgents(): AgentInfo[] {
   const states = readStateFiles();
   const panes = getTmuxPanes();
   const agents: AgentInfo[] = [];
@@ -283,18 +365,6 @@ function buildAgentList(): AgentInfo[] {
         localSha: "",
       });
     }
-  }
-
-  const repoRoots = [...new Set(agents.map((a) => a.repoRoot))];
-  const prMap = fetchPRs(repoRoots);
-  for (const agent of agents) {
-    if (agent.branch && prMap.has(agent.branch)) {
-      agent.pr = prMap.get(agent.branch)!;
-    }
-    agent.commitsAhead = getCommitsAhead(agent.workspace);
-    agent.lastRemoteCommit = getLastRemoteCommit(agent.workspace);
-    agent.remoteSha = getRemoteSha(agent.workspace);
-    agent.localSha = getLocalSha(agent.workspace);
   }
 
   return agents;
@@ -481,34 +551,70 @@ export default function commandCenterExtension(pi: ExtensionAPI) {
         (tui, theme, _kb, done) => {
           const myCwd = ctx.cwd;
           let agents: AgentInfo[] = [];
-          // The overlay is the worker inspector. Hide the session hosting it
-          // (myCwd) and the orchestrator (shown as ◆ in the status line, not a
-          // worker card) — role-based identity per design doc Phase 5.3.
           let selectedIndex = 0;
           let scrollOffset = 0;
           let refreshTimer: ReturnType<typeof setInterval> | null = null;
           let lastRefreshed = "";
+          // Async-refresh bookkeeping (design doc Phase 4.1): a monotonic token so
+          // a slow enrichment that resolves after a newer refresh — or after the
+          // overlay is disposed — is discarded, and an AbortController so its git/gh
+          // subprocesses are actually cancelled rather than left running.
+          let refreshToken = 0;
+          let currentAbort: AbortController | null = null;
+          let disposed = false;
 
-          function refresh() {
-            const prev = agents[selectedIndex];
-            agents = buildAgentList().filter((a) => a.workspace !== myCwd && a.role !== "orchestrator");
+          const viewport = () => (process.stdout.rows ?? 40) - CHROME_LINES;
 
-            // Try to preserve selection by matching workspace path
-            if (prev) {
-              const idx = agents.findIndex((a) => a.workspace === prev.workspace);
+          async function refresh(force = false) {
+            // Fast tier: rebuild from state files + tmux panes and render at once,
+            // carrying forward the previous agents' enrichment so cards don't flash
+            // empty while the async tier catches up. Hide the host session (myCwd)
+            // and the orchestrator (shown as ◆ in the status line, not a worker
+            // card) — role-based identity per design doc Phase 5.3.
+            const prevByWs = new Map(agents.map((a) => [a.workspace, a]));
+            const prevSel = agents[selectedIndex];
+            agents = buildBaseAgents().filter((a) => a.workspace !== myCwd && a.role !== "orchestrator");
+            for (const a of agents) {
+              const p = prevByWs.get(a.workspace);
+              if (!p) continue;
+              a.pr = p.pr;
+              a.commitsAhead = p.commitsAhead;
+              a.remoteSha = p.remoteSha;
+              a.localSha = p.localSha;
+              a.lastRemoteCommit = p.lastRemoteCommit;
+            }
+            if (prevSel) {
+              const idx = agents.findIndex((a) => a.workspace === prevSel.workspace);
               if (idx !== -1) selectedIndex = idx;
             }
             selectedIndex = Math.min(selectedIndex, Math.max(0, agents.length - 1));
-            scrollOffset = adjustScroll(agents, selectedIndex, scrollOffset, (process.stdout.rows ?? 40) - CHROME_LINES);
+            scrollOffset = adjustScroll(agents, selectedIndex, scrollOffset, viewport());
             lastRefreshed = new Date().toLocaleTimeString();
+            tui.requestRender();
+
+            // Slow tier: enrich off the render path. Cancel any prior in-flight run.
+            currentAbort?.abort();
+            const abort = new AbortController();
+            currentAbort = abort;
+            const token = ++refreshToken;
+            const target = agents;
+            try {
+              await enrichAgents(target, force, abort.signal);
+            } catch {
+              // aborted or failed — leave the carried-forward data in place
+            }
+            if (disposed || token !== refreshToken || target !== agents) return;
+            scrollOffset = adjustScroll(agents, selectedIndex, scrollOffset, viewport());
             tui.requestRender();
           }
 
-          refresh();
-          refreshTimer = setInterval(refresh, REFRESH_INTERVAL_MS);
+          void refresh();
+          refreshTimer = setInterval(() => void refresh(), REFRESH_INTERVAL_MS);
 
           const component = {
             dispose() {
+              disposed = true;
+              currentAbort?.abort();
               if (refreshTimer) clearInterval(refreshTimer);
             },
 
@@ -581,7 +687,7 @@ export default function commandCenterExtension(pi: ExtensionAPI) {
                 return;
               }
               if (matchesKey(data, "r")) {
-                refresh();
+                void refresh(true); // manual refresh forces a gh refetch, bypassing the PR cache
                 return;
               }
               if (matchesKey(data, Key.up)) {
