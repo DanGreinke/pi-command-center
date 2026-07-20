@@ -20,7 +20,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Key, matchesKey, visibleWidth } from "@earendil-works/pi-tui";
 import { execSync, spawnSync } from "child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync } from "fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "fs";
 import { homedir } from "os";
 import { basename, join } from "path";
 
@@ -79,14 +79,22 @@ interface AgentInfo {
   localSha: string;
 }
 
+// A live agent's reporter heartbeats its state file every ~10s. A file older
+// than a few heartbeats is a crashed/killed agent whose reporter never ran
+// session_shutdown to delete it — skip it (kept in sync with bin/_cc-lib.js).
+const HEARTBEAT_STALE_MS = 30 * 1000;
+
 function readStateFiles(): CCState[] {
   if (!existsSync(CC_STATE_DIR)) return [];
+  const now = Date.now();
   try {
     return readdirSync(CC_STATE_DIR)
       .filter((f) => f.endsWith(".json"))
       .flatMap((f) => {
+        const path = join(CC_STATE_DIR, f);
         try {
-          return [JSON.parse(readFileSync(join(CC_STATE_DIR, f), "utf8")) as CCState];
+          if (now - statSync(path).mtimeMs > HEARTBEAT_STALE_MS) return []; // dead agent — orphaned file
+          return [JSON.parse(readFileSync(path, "utf8")) as CCState];
         } catch {
           return [];
         }
@@ -215,6 +223,8 @@ function buildAgentList(): AgentInfo[] {
   }
 
   for (const state of states) {
+    // Phantom (crashed-agent) state files are already dropped in readStateFiles
+    // by heartbeat mtime; anything here is a live agent.
     stateByPath.set(state.workspace, state);
     // Prefer live window ID (survives agent restarts without state file updates)
     const tmuxWindow = (state.tmuxPane ? paneToWindow.get(state.tmuxPane) : undefined) ?? state.tmuxWindow;

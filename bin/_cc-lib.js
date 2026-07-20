@@ -12,11 +12,20 @@
  * tmux's current working directory.
  */
 
-const { readdirSync, readFileSync, existsSync } = require("fs");
+const { readdirSync, readFileSync, existsSync, statSync } = require("fs");
 const { homedir } = require("os");
 const { join } = require("path");
 
 const CC_STATE_DIR = join(homedir(), ".pi/agent/cc-state");
+
+// A live agent's reporter heartbeats its state file every ~10s (STATUS_REFRESH_MS
+// in cc-reporter.ts). A file not touched within this window belongs to a crashed
+// or killed agent whose reporter never ran session_shutdown to delete it — treat
+// it as dead. Set to ~3 missed heartbeats to tolerate scheduling jitter. Note we
+// deliberately do NOT key liveness off the state's tmuxPane: tmux recycles pane
+// ids across server restarts, so a months-old orphan can collide with a live
+// pane id (and mislead the picker into a wrong jump).
+const HEARTBEAT_STALE_MS = 30 * 1000;
 
 // Written by `cc-worktree status` (Phase 3 — not built yet). Contract:
 // { mergedCount: number, updatedAt: string }. Missing/unreadable file just
@@ -24,14 +33,23 @@ const CC_STATE_DIR = join(homedir(), ".pi/agent/cc-state");
 // (that would defeat the point of a cheap, pollable status line).
 const CC_WORKTREE_CACHE = join(homedir(), ".pi/agent/cc-worktree-status.json");
 
+// Reads the state files, dropping phantoms. The reporter only deletes its state
+// file on a clean session_shutdown, so a crashed/killed agent orphans its file
+// forever — there was a live example of a 2-month-old orphan. Liveness is by
+// heartbeat freshness: a file whose mtime hasn't advanced within
+// HEARTBEAT_STALE_MS is a dead agent and is skipped, so it never shows in the
+// status line or the picker (which would otherwise offer a stale jump target).
 function readStates() {
   if (!existsSync(CC_STATE_DIR)) return [];
+  const now = Date.now();
   try {
     return readdirSync(CC_STATE_DIR)
       .filter((f) => f.endsWith(".json"))
       .flatMap((f) => {
+        const path = join(CC_STATE_DIR, f);
         try {
-          return [JSON.parse(readFileSync(join(CC_STATE_DIR, f), "utf8"))];
+          if (now - statSync(path).mtimeMs > HEARTBEAT_STALE_MS) return []; // dead agent — orphaned file
+          return [JSON.parse(readFileSync(path, "utf8"))];
         } catch {
           return []; // mid-write or corrupt — skip rather than crash the status line
         }
